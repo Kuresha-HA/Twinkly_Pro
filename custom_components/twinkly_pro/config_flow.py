@@ -15,6 +15,7 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import callback
+from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 import homeassistant.helpers.config_validation as cv
 
@@ -95,7 +96,7 @@ class TwinklyProConfigFlow(ConfigFlow, domain=DOMAIN):
         return configured_ids, configured_hosts
 
     def _build_entry_data(self, dev: DiscoveredTwinklyDevice) -> dict[str, Any]:
-        """Build ConfigEntry data dict from a DiscoveredTwinklyDevice."""
+        """Build ConfigEntry data dict from a DiscoveredTwinklyDevice (never persists Cloud passwords)."""
         return {
             CONF_HOST: dev.host,
             CONF_MAC: dev.mac,
@@ -108,7 +109,6 @@ class TwinklyProConfigFlow(ConfigFlow, domain=DOMAIN):
             CONF_COMPOSITION_NAME: dev.composition_name,
             CONF_GROUP_UID: dev.group_uid,
             CONF_CLOUD_EMAIL: self._cloud_email,
-            CONF_CLOUD_PASSWORD: self._cloud_password,
         }
 
     def _build_entry_title(self, dev: DiscoveredTwinklyDevice) -> str:
@@ -252,7 +252,9 @@ class TwinklyProConfigFlow(ConfigFlow, domain=DOMAIN):
         schema = vol.Schema(
             {
                 vol.Optional(CONF_CLOUD_EMAIL, default=""): str,
-                vol.Optional(CONF_CLOUD_PASSWORD, default=""): str,
+                vol.Optional(CONF_CLOUD_PASSWORD, default=""): selector.TextSelector(
+                    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+                ),
                 vol.Optional(CONF_SKIP_CLOUD, default=False): bool,
             }
         )
@@ -563,12 +565,6 @@ class TwinklyProOptionsFlowHandler(OptionsFlow):
                     CONF_CLOUD_EMAIL,
                     default=options.get(
                         CONF_CLOUD_EMAIL, data.get(CONF_CLOUD_EMAIL, "")
-                    ),
-                ): str,
-                vol.Optional(
-                    CONF_CLOUD_PASSWORD,
-                    default=options.get(
-                        CONF_CLOUD_PASSWORD, data.get(CONF_CLOUD_PASSWORD, "")
                     ),
                 ): str,
             }

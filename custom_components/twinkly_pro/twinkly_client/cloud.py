@@ -179,6 +179,7 @@ class CloudAccountResult:
     lan_only_devices: list[DiscoveredTwinklyDevice] = field(default_factory=list)
     scenes: list[str] = field(default_factory=list)
     compositions: dict[str, str] = field(default_factory=dict)  # group_uid -> name
+    cloud_error: str = ""
 
 
 def _normalize_mac(raw_mac: str) -> str:
@@ -226,7 +227,7 @@ class TwinklyCloudClient:
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=5.0)
+                timeout=aiohttp.ClientTimeout(total=10.0, connect=4.0, sock_read=8.0)
             )
             self._owns_session = True
         return self._session
@@ -247,7 +248,7 @@ class TwinklyCloudClient:
                 f"{TWINKLY_CLOUD_BASE}/auth",
                 json={"username": email, "password": password},
                 headers={"Accept": "application/json"},
-                timeout=aiohttp.ClientTimeout(total=3.5),
+                timeout=aiohttp.ClientTimeout(total=10.0, connect=4.0, sock_read=8.0),
             ) as resp:
                 if resp.status in (200, 201):
                     data = await resp.json(content_type=None)
@@ -283,7 +284,7 @@ class TwinklyCloudClient:
                 async with session.get(
                     f"{TWINKLY_CLOUD_BASE}{path}",
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=3.5),
+                    timeout=aiohttp.ClientTimeout(total=10.0, connect=4.0, sock_read=8.0),
                 ) as resp:
                     if resp.status == 200:
                         data = await resp.json(content_type=None)
@@ -338,6 +339,9 @@ class TwinklyCloudClient:
         scenes_set: set[str] = set()
 
         # 1. Inspect /v2/objects (virtual objects, grouped compositions, scenes, installations)
+        raw_devices: list[dict[str, Any]] = [
+            d for d in cloud_inv.get("devices", []) if isinstance(d, dict)
+        ]
         device_to_comp: dict[str, tuple[str, str, str]] = {}  # mac_or_uuid -> (group_uid, comp_name, scene_name)
         obj_created_by_name: dict[str, str] = {}
         for obj in cloud_inv.get("objects", []):
@@ -385,9 +389,9 @@ class TwinklyCloudClient:
             if isinstance(sub_devs, list):
                 for sd in sub_devs:
                     if isinstance(sd, dict):
-                        cloud_inv.setdefault("devices", []).append(sd)
+                        raw_devices.append(sd)
             elif obj.get("mac") or obj.get("product_code") or obj.get("hw_address"):
-                cloud_inv.setdefault("devices", []).append(obj)
+                raw_devices.append(obj)
 
         # Also check profile for nested devices/objects
         for prof in cloud_inv.get("profile", []):
@@ -397,11 +401,11 @@ class TwinklyCloudClient:
                     if isinstance(arr, list):
                         for item in arr:
                             if isinstance(item, dict):
-                                cloud_inv.setdefault("devices", []).append(item)
+                                raw_devices.append(item)
 
         # 2. Parse all physical devices (including Twinkly Music TMD01USB)
         seen_keys: set[str] = set()
-        for cdev in cloud_inv.get("devices", []):
+        for cdev in raw_devices:
             if not isinstance(cdev, dict):
                 continue
             if (

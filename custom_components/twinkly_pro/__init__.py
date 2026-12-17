@@ -25,7 +25,15 @@ from .const import (
     SERVICE_STOP_RT_EFFECT,
     SERVICE_UPLOAD_GENERATED_MOVIE,
 )
-from .twinkly_client import CURATED_GALLERY_TEMPLATES
+from .twinkly_client import (
+    CURATED_GALLERY_TEMPLATES,
+    MAX_DURATION,
+    MAX_FPS,
+    MIN_DURATION,
+    MIN_FPS,
+    SyncInfo,
+    validate_effect_params,
+)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -409,6 +417,23 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await c.async_shutdown()
         _sync_active_coordinators(hass)
 
+        remaining = [
+            e
+            for e in hass.config_entries.async_entries(DOMAIN)
+            if e.entry_id != entry.entry_id
+        ]
+        if not remaining:
+            for svc in (
+                SERVICE_SET_MODE,
+                SERVICE_UPLOAD_GENERATED_MOVIE,
+                SERVICE_SET_PLAYLIST,
+                SERVICE_START_RT_EFFECT,
+                SERVICE_STOP_RT_EFFECT,
+                SERVICE_CONFIGURE_SYNC_GROUP,
+            ):
+                if hass.services.has_service(DOMAIN, svc):
+                    hass.services.async_remove(DOMAIN, svc)
+
     return unload_ok
 
 
@@ -431,15 +456,17 @@ def _async_register_services(hass: HomeAssistant) -> None:
         coord = _resolve_coordinator(hass, call.data.get("entry_id"))
         if not coord:
             return
-        params = {
-            "primary_color": call.data.get("primary_color", "#ff007f"),
-            "secondary_color": call.data.get("secondary_color", "#00e5ff"),
-            "tertiary_color": call.data.get("tertiary_color", "#7c00ff"),
-            "speed": float(call.data.get("speed", 1.0)),
-            "scale": float(call.data.get("scale", 1.0)),
-        }
+        params = validate_effect_params(
+            {
+                "primary_color": call.data.get("primary_color", "#ff007f"),
+                "secondary_color": call.data.get("secondary_color", "#00e5ff"),
+                "tertiary_color": call.data.get("tertiary_color", "#7c00ff"),
+                "speed": call.data.get("speed", 1.0),
+                "scale": call.data.get("scale", 1.0),
+            }
+        )
         await coord.async_upload_generated_movie(
-            name=str(call.data.get("name", "Studio Effect")),
+            name=str(call.data.get("name", "Studio Effect"))[:32],
             preset=str(call.data.get("preset", "rainbow_wave")),
             duration_seconds=float(call.data.get("duration_seconds", 6.0)),
             fps=int(call.data.get("fps", 20)),
@@ -451,21 +478,25 @@ def _async_register_services(hass: HomeAssistant) -> None:
         coord = _resolve_coordinator(hass, call.data.get("entry_id"))
         if not coord:
             return
-        target = coord.get_target_coordinator()
+        target = coord.get_target_coordinator(strict=True)
         entries = list(call.data.get("entries", []))
-        await target.client.set_playlist(entries, activate=True)
+        async with target._cmd_lock:
+            await target.client.set_playlist(entries, activate=True)
+            target._force_catalog_refresh = True
         await target.async_request_refresh()
 
     async def handle_start_rt_effect(call: ServiceCall) -> None:
         coord = _resolve_coordinator(hass, call.data.get("entry_id"))
         if not coord:
             return
-        params = {
-            "primary_color": call.data.get("primary_color", "#ff007f"),
-            "secondary_color": call.data.get("secondary_color", "#00e5ff"),
-            "speed": float(call.data.get("speed", 1.0)),
-            "scale": float(call.data.get("scale", 1.0)),
-        }
+        params = validate_effect_params(
+            {
+                "primary_color": call.data.get("primary_color", "#ff007f"),
+                "secondary_color": call.data.get("secondary_color", "#00e5ff"),
+                "speed": call.data.get("speed", 1.0),
+                "scale": call.data.get("scale", 1.0),
+            }
+        )
         await coord.async_start_rt_effect(
             preset=str(call.data.get("preset", "rainbow_wave")),
             fps=int(call.data.get("fps", 25)),
@@ -496,43 +527,124 @@ def _async_register_services(hass: HomeAssistant) -> None:
     )
 
 
+async def _rollback_sync_states(
+    modified: list[tuple[TwinklyProCoordinator, SyncInfo]],
+) -> None:
+    """Best-effort rollback of controller sync states in reverse order on group setup failure."""
+    for coord, prev_sync in reversed(modified):
+        try:
+            async with coord._cmd_lock:
+                await coord.client.set_sync(
+                    mode=prev_sync.mode or "none",
+                    group_uid=prev_sync.group_uid,
+                    master_uid=prev_sync.master_uid,
+                    slave_id=prev_sync.slave_id,
+                    compat_mode=prev_sync.compat_mode,
+                )
+        except Exception as err:
+            _LOGGER.warning(
+                "Rollback of sync state failed for %s (%s): %s",
+                coord.coord_id,
+                coord.host,
+                err,
+            )
+
+
 async def _async_configure_group_internal(
     hass: HomeAssistant,
     master_entry_id: str,
     slave_entry_ids: list[str],
 ) -> dict[str, Any]:
-    """Configure Master/Slave group synchronization across selected controllers."""
+    """Atomically configure Master/Slave group synchronization across selected controllers."""
     coordinators = _sync_active_coordinators(hass)
     master_coord = coordinators.get(master_entry_id)
     if not master_coord:
         raise ValueError(f"Master entry_id '{master_entry_id}' not found")
+    if master_coord.is_music_dongle:
+        raise ValueError("Twinkly Music dongle cannot act as Master controller")
+    if not master_coord.host or not (master_coord.data and master_coord.data.online):
+        raise ValueError("Master controller must be online before configuring sync group")
 
-    if not slave_entry_ids:
-        # Disband group on master
-        await master_coord.client.set_sync(mode="none")
-        await master_coord.async_request_refresh()
+    # Deduplicate and validate all slaves up-front before touching any device
+    unique_slaves: list[TwinklyProCoordinator] = []
+    seen_ids: set[str] = set()
+    for sid in slave_entry_ids:
+        if sid in seen_ids:
+            continue
+        if sid == master_entry_id:
+            raise ValueError("Master controller cannot also be added as a Slave")
+        seen_ids.add(sid)
+        slave_coord = coordinators.get(sid)
+        if not slave_coord:
+            raise ValueError(f"Slave entry_id '{sid}' not found")
+        if slave_coord.is_music_dongle:
+            raise ValueError("Twinkly Music dongle cannot be added to a LED sync group")
+        if not slave_coord.host or not (slave_coord.data and slave_coord.data.online):
+            raise ValueError(
+                f"Slave controller '{slave_coord.coord_id}' must be online before grouping"
+            )
+        unique_slaves.append(slave_coord)
+
+    if not unique_slaves:
+        # Disband group on master and any currently attached slaves
+        targets_to_disband: list[TwinklyProCoordinator] = [master_coord]
+        master_group_uid = master_coord.data.sync.group_uid if master_coord.data else ""
+        master_uuid = master_coord.data.gestalt.uuid if master_coord.data else ""
+        for coord in coordinators.values():
+            if coord is master_coord or coord.is_music_dongle or not coord.data or not coord.data.online:
+                continue
+            if (
+                (master_group_uid and coord.data.sync.group_uid == master_group_uid)
+                or (master_uuid and coord.data.sync.master_uid == master_uuid)
+            ):
+                targets_to_disband.append(coord)
+
+        modified: list[tuple[TwinklyProCoordinator, SyncInfo]] = []
+        try:
+            for coord in targets_to_disband:
+                prev_sync = coord.data.sync if coord.data else SyncInfo()
+                async with coord._cmd_lock:
+                    await coord.client.set_sync(mode="none")
+                modified.append((coord, prev_sync))
+        except Exception:
+            await _rollback_sync_states(modified)
+            raise
+
+        await asyncio.gather(*(c.async_request_refresh() for c in targets_to_disband))
         return {"group_uid": "", "mode": "none"}
 
+    # Two-phase creation: snapshot prior states -> apply Master & Slaves -> rollback on any error
     group_uid = uuid.uuid4().hex[:16]
     master_gestalt = await master_coord.client.get_gestalt()
     master_uuid = master_gestalt.uuid
 
-    await master_coord.client.set_sync(mode="master", group_uid=group_uid)
-    await master_coord.async_request_refresh()
+    modified_states: list[tuple[TwinklyProCoordinator, SyncInfo]] = []
+    try:
+        prev_master = master_coord.data.sync if master_coord.data else SyncInfo()
+        async with master_coord._cmd_lock:
+            await master_coord.client.set_sync(mode="master", group_uid=group_uid)
+        modified_states.append((master_coord, prev_master))
 
-    for idx, slave_entry_id in enumerate(slave_entry_ids, start=1):
-        slave_coord = coordinators.get(slave_entry_id)
-        if not slave_coord or slave_coord is master_coord:
-            continue
-        await slave_coord.client.set_sync(
-            mode="slave",
-            group_uid=group_uid,
-            master_uid=master_uuid,
-            slave_id=idx,
-        )
-        await slave_coord.async_request_refresh()
+        for idx, slave_coord in enumerate(unique_slaves, start=1):
+            prev_slave = slave_coord.data.sync if slave_coord.data else SyncInfo()
+            async with slave_coord._cmd_lock:
+                await slave_coord.client.set_sync(
+                    mode="slave",
+                    group_uid=group_uid,
+                    master_uid=master_uuid,
+                    slave_id=idx,
+                )
+            modified_states.append((slave_coord, prev_slave))
+    except Exception:
+        await _rollback_sync_states(modified_states)
+        raise
 
-    return {"group_uid": group_uid, "mode": "master", "slaves": len(slave_entry_ids)}
+    await asyncio.gather(
+        master_coord.async_request_refresh(),
+        *(s.async_request_refresh() for s in unique_slaves),
+    )
+
+    return {"group_uid": group_uid, "mode": "master", "slaves": len(unique_slaves)}
 
 
 # -----------------------------------------------------------------------------
@@ -702,6 +814,18 @@ if _HAS_HA:
             },
         )
 
+    def _require_admin_user(
+        connection: websocket_api.ActiveConnection, msg_id: int
+    ) -> bool:
+        """Verify caller is a Home Assistant administrator for privileged WebSocket operations."""
+        user = getattr(connection, "user", None)
+        if user is not None and not user.is_admin:
+            connection.send_error(
+                msg_id, "unauthorized", "Administrator privileges required"
+            )
+            return False
+        return True
+
     @websocket_api.websocket_command(
         {
             vol.Required("type"): "twinkly_pro/control_device",
@@ -724,17 +848,27 @@ if _HAS_HA:
 
         action = msg["action"]
         payload = msg.get("payload", {})
+        if action == "delete_all_movies" and not _require_admin_user(
+            connection, msg["id"]
+        ):
+            return
+
         try:
             if action == "set_mode":
                 await coord.async_set_mode(str(payload["mode"]))
             elif action == "set_brightness":
-                await coord.async_set_brightness(int(payload["value"]))
+                val = max(0, min(100, int(payload["value"])))
+                await coord.async_set_brightness(val)
             elif action == "set_color":
                 await coord.async_set_color(
-                    red=int(payload.get("red", 255)),
-                    green=int(payload.get("green", 255)),
-                    blue=int(payload.get("blue", 255)),
-                    white=payload.get("white"),
+                    red=max(0, min(255, int(payload.get("red", 255)))),
+                    green=max(0, min(255, int(payload.get("green", 255)))),
+                    blue=max(0, min(255, int(payload.get("blue", 255)))),
+                    white=(
+                        max(0, min(255, int(payload["white"])))
+                        if payload.get("white") is not None
+                        else None
+                    ),
                 )
             elif action == "select_movie":
                 await coord.async_select_movie(int(payload["movie_id"]))
@@ -746,10 +880,15 @@ if _HAS_HA:
                     unique_id=str(payload.get("unique_id", "")),
                 )
             elif action == "delete_all_movies":
-                target = coord.get_target_coordinator()
-                await target.client.delete_all_movies()
+                target = coord.get_target_coordinator(strict=True)
+                async with target._cmd_lock:
+                    if target.streamer.is_streaming:
+                        await target.streamer.stop()
+                    await target.client.delete_all_movies()
+                    target._force_catalog_refresh = True
                 await target.async_request_refresh()
             elif action == "refresh":
+                coord._force_catalog_refresh = True
                 await coord.async_request_refresh()
             else:
                 connection.send_error(
@@ -770,10 +909,16 @@ if _HAS_HA:
             vol.Required("type"): "twinkly_pro/apply_effect",
             vol.Required("entry_id"): str,
             vol.Required("target_mode"): vol.In(["rt", "upload"]),
-            vol.Required("preset"): str,
-            vol.Optional("name", default="Studio Effect"): str,
-            vol.Optional("fps", default=24): int,
-            vol.Optional("duration", default=6.0): vol.Coerce(float),
+            vol.Required("preset"): vol.In(list(BUILTIN_EFFECT_PRESETS.keys())),
+            vol.Optional("name", default="Studio Effect"): vol.All(
+                str, vol.Length(min=1, max=32)
+            ),
+            vol.Optional("fps", default=24): vol.All(
+                vol.Coerce(int), vol.Range(min=MIN_FPS, max=MAX_FPS)
+            ),
+            vol.Optional("duration", default=6.0): vol.All(
+                vol.Coerce(float), vol.Range(min=MIN_DURATION, max=MAX_DURATION)
+            ),
             vol.Optional("params", default={}): dict,
         }
     )
@@ -784,26 +929,32 @@ if _HAS_HA:
         msg: dict[str, Any],
     ) -> None:
         """Start live UDP RT effect or compile & upload 2D/3D movie to device flash."""
+        if msg["target_mode"] == "upload" and not _require_admin_user(
+            connection, msg["id"]
+        ):
+            return
+
         coord = _resolve_coordinator(hass, msg["entry_id"])
         if not coord:
             connection.send_error(msg["id"], "not_found", "Device not found")
             return
 
         try:
+            clean_params = validate_effect_params(msg.get("params"))
             if msg["target_mode"] == "rt":
                 await coord.async_start_rt_effect(
                     preset=msg["preset"],
                     fps=int(msg["fps"]),
-                    params=msg.get("params", {}),
+                    params=clean_params,
                 )
                 movie_id = None
             else:
                 movie_id = await coord.async_upload_generated_movie(
-                    name=msg["name"],
+                    name=msg["name"][:32],
                     preset=msg["preset"],
                     duration_seconds=float(msg["duration"]),
                     fps=int(msg["fps"]),
-                    params=msg.get("params", {}),
+                    params=clean_params,
                     activate=True,
                 )
 
@@ -822,7 +973,17 @@ if _HAS_HA:
         {
             vol.Required("type"): "twinkly_pro/save_playlist",
             vol.Required("entry_id"): str,
-            vol.Required("entries"): list,
+            vol.Required("entries"): [
+                vol.Schema(
+                    {
+                        vol.Required("unique_id"): vol.All(str, vol.Length(min=1, max=128)),
+                        vol.Optional("duration", default=30): vol.All(
+                            vol.Coerce(int), vol.Range(min=1, max=3600)
+                        ),
+                    },
+                    extra=vol.ALLOW_EXTRA,
+                )
+            ],
             vol.Optional("activate", default=True): bool,
         }
     )
@@ -833,17 +994,24 @@ if _HAS_HA:
         msg: dict[str, Any],
     ) -> None:
         """Save edited playlist queue to the Twinkly controller."""
+        if not _require_admin_user(connection, msg["id"]):
+            return
+
         coord = _resolve_coordinator(hass, msg["entry_id"])
         if not coord:
             connection.send_error(msg["id"], "not_found", "Device not found")
             return
 
         try:
-            target = coord.get_target_coordinator()
-            await target.client.set_playlist(
-                entries=msg["entries"],
-                activate=bool(msg.get("activate", True)),
-            )
+            target = coord.get_target_coordinator(strict=True)
+            async with target._cmd_lock:
+                if target.streamer.is_streaming:
+                    await target.streamer.stop()
+                await target.client.set_playlist(
+                    entries=msg["entries"],
+                    activate=bool(msg.get("activate", True)),
+                )
+                target._force_catalog_refresh = True
             await target.async_request_refresh()
             connection.send_result(
                 msg["id"],
@@ -857,7 +1025,7 @@ if _HAS_HA:
         {
             vol.Required("type"): "twinkly_pro/configure_group",
             vol.Required("master_entry_id"): str,
-            vol.Optional("slave_entry_ids", default=[]): list,
+            vol.Optional("slave_entry_ids", default=[]): [str],
         }
     )
     @websocket_api.async_response
@@ -867,6 +1035,9 @@ if _HAS_HA:
         msg: dict[str, Any],
     ) -> None:
         """Create or disband a Master/Slave synchronization group."""
+        if not _require_admin_user(connection, msg["id"]):
+            return
+
         try:
             res = await _async_configure_group_internal(
                 hass,

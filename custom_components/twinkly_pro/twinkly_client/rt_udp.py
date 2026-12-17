@@ -10,12 +10,26 @@ from typing import Any
 
 from .client import TwinklyClient, TwinklyError
 from .models import DeviceCapabilities
-from .movie_encoder import _normalize_coordinates, generate_effect_frame
+from .movie_encoder import (
+    MAX_FPS,
+    MIN_FPS,
+    _normalize_coordinates,
+    generate_effect_frame,
+    validate_effect_params,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 UDP_RT_PORT = 7777
 MAX_FRAGMENT_PAYLOAD = 900  # 300 RGB LEDs or 225 RGBW LEDs per UDP packet
+MAX_V3_FRAGMENTS = 255
+MAX_CONSECUTIVE_SEND_ERRORS = 10
+
+RT_STATE_STOPPED = "stopped"
+RT_STATE_STARTING = "starting"
+RT_STATE_RUNNING = "running"
+RT_STATE_STOPPING = "stopping"
+RT_STATE_FAILED = "failed"
 
 
 class TwinklyRealtimeStreamer:
@@ -27,14 +41,24 @@ class TwinklyRealtimeStreamer:
         self.port = port
         self._sock: socket.socket | None = None
         self._task: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
         self._running = False
+        self.state: str = RT_STATE_STOPPED
+        self.last_error: str | None = None
         self.active_preset: str = ""
         self.active_params: dict[str, Any] = {}
+        self._previous_mode: str | None = None
+        self._consecutive_send_errors: int = 0
 
     @property
     def is_streaming(self) -> bool:
         """Return True if a background RT effect loop is currently active."""
-        return self._running and self._task is not None and not self._task.done()
+        return (
+            self.state == RT_STATE_RUNNING
+            and self._running
+            and self._task is not None
+            and not self._task.done()
+        )
 
     def _ensure_socket(self) -> socket.socket:
         """Create non-blocking UDP socket if not already open."""
@@ -43,6 +67,25 @@ class TwinklyRealtimeStreamer:
             sock.setblocking(False)
             self._sock = sock
         return self._sock
+
+    def _close_socket(self) -> None:
+        """Close the UDP socket safely (idempotent)."""
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def close_sync(self) -> None:
+        """Synchronously abort task and close UDP socket (used when host IP changes)."""
+        self._running = False
+        self.active_preset = ""
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self._task = None
+        self._close_socket()
+        self.state = RT_STATE_STOPPED
 
     @staticmethod
     def build_v1_packets(
@@ -68,7 +111,7 @@ class TwinklyRealtimeStreamer:
         - Byte 0: 0x03 (protocol version 3)
         - Bytes 1..8: 8-byte decoded authentication token
         - Bytes 9..10: 0x00, 0x00
-        - Byte 11: fragment index (0, 1, 2, ...)
+        - Byte 11: fragment index (0..255)
         - Bytes 12..N: LED byte slice (up to 900 bytes per packet)
         """
         token_8 = (raw_token or b"\x00" * 8)[:8].ljust(8, b"\x00")
@@ -77,8 +120,12 @@ class TwinklyRealtimeStreamer:
         fragment_idx = 0
 
         for offset in range(0, max(1, total_len), MAX_FRAGMENT_PAYLOAD):
+            if fragment_idx > MAX_V3_FRAGMENTS:
+                raise ValueError(
+                    f"Frame too large ({total_len} bytes): exceeds {MAX_V3_FRAGMENTS + 1} UDP v3 fragments"
+                )
             chunk = frame_bytes[offset : offset + MAX_FRAGMENT_PAYLOAD]
-            header = b"\x03" + token_8 + b"\x00\x00" + bytes((fragment_idx & 0xFF,))
+            header = b"\x03" + token_8 + b"\x00\x00" + bytes((fragment_idx,))
             packets.append(header + chunk)
             fragment_idx += 1
 
@@ -89,8 +136,8 @@ class TwinklyRealtimeStreamer:
         frame_bytes: bytes,
         rt_version: int = 3,
         bytes_per_led: int = 3,
-    ) -> None:
-        """Send a single raw RGB/RGBW/AWW frame over UDP to the Twinkly device."""
+    ) -> bool:
+        """Send a single raw RGB/RGBW/AWW frame over UDP. Returns True if all packets sent."""
         if not self.client.raw_token:
             await self.client.authenticate()
 
@@ -104,44 +151,80 @@ class TwinklyRealtimeStreamer:
         sock = self._ensure_socket()
         target = (self.client.host, self.port)
 
+        all_ok = True
         for pkt in packets:
             try:
                 sock.sendto(pkt, target)
             except OSError as err:
+                all_ok = False
+                self._consecutive_send_errors += 1
+                self.last_error = f"UDP sendto failed: {err}"
                 _LOGGER.debug("UDP sendto error on %s: %s", self.client.host, err)
+                break
+        if all_ok:
+            self._consecutive_send_errors = 0
+        return all_ok
 
     async def start_effect_stream(
         self,
         preset: str = "rainbow_wave",
         fps: int = 25,
         params: dict[str, Any] | None = None,
+        previous_mode: str | None = None,
     ) -> None:
         """Switch device to RT mode and start continuous UDP procedural streaming."""
-        await self.stop()
+        async with self._lock:
+            await self._stop_locked(restore_mode=None)
 
-        if not self.client.raw_token:
-            await self.client.authenticate()
+            self.state = RT_STATE_STARTING
+            self.last_error = None
+            self._consecutive_send_errors = 0
 
-        await self.client.set_mode("rt")
-        gestalt = await self.client.get_gestalt()
-        caps = DeviceCapabilities.from_gestalt(gestalt)
-        layout = await self.client.get_layout()
-        norm_coords = _normalize_coordinates(layout.coordinates)
+            try:
+                if not self.client.raw_token:
+                    await self.client.authenticate()
 
-        self.active_preset = preset
-        self.active_params = dict(params or {})
-        self._running = True
-        self._task = asyncio.create_task(
-            self._stream_loop(
-                preset=preset,
-                norm_coords=norm_coords,
-                bytes_per_led=gestalt.bytes_per_led,
-                fps=max(5, min(60, fps)),
-                params=self.active_params,
-                rt_version=caps.rt_protocol_version,
-                color_profile=caps.color_profile,
-            )
-        )
+                if previous_mode is not None:
+                    self._previous_mode = previous_mode
+                else:
+                    try:
+                        curr = await self.client.get_mode()
+                        if curr and curr != "rt":
+                            self._previous_mode = curr
+                    except TwinklyError:
+                        self._previous_mode = self._previous_mode or "off"
+
+                clean_fps = max(MIN_FPS, min(MAX_FPS, int(fps)))
+                clean_params = validate_effect_params(params)
+
+                await self.client.set_mode("rt")
+                gestalt = await self.client.get_gestalt()
+                caps = DeviceCapabilities.from_gestalt(gestalt)
+                layout = await self.client.get_layout()
+                norm_coords = _normalize_coordinates(layout.coordinates)
+
+                self.active_preset = preset
+                self.active_params = clean_params
+                self._running = True
+                self.state = RT_STATE_RUNNING
+                self._task = asyncio.create_task(
+                    self._stream_loop(
+                        preset=preset,
+                        norm_coords=norm_coords,
+                        bytes_per_led=gestalt.bytes_per_led,
+                        fps=clean_fps,
+                        params=self.active_params,
+                        rt_version=caps.rt_protocol_version,
+                        color_profile=caps.color_profile,
+                    )
+                )
+            except Exception as err:
+                self._running = False
+                self.active_preset = ""
+                self.state = RT_STATE_FAILED
+                self.last_error = str(err)
+                self._close_socket()
+                raise
 
     async def _stream_loop(
         self,
@@ -157,6 +240,7 @@ class TwinklyRealtimeStreamer:
         frame_interval = 1.0 / float(fps)
         start_time = time.monotonic()
         last_mode_keepalive = start_time
+        unexpected_failure = False
 
         try:
             while self._running:
@@ -170,8 +254,12 @@ class TwinklyRealtimeStreamer:
                     last_mode_keepalive = now
                     try:
                         await self.client.set_mode("rt")
-                    except TwinklyError:
-                        pass
+                    except TwinklyError as err:
+                        _LOGGER.debug(
+                            "RT keepalive set_mode failed on %s: %s",
+                            self.client.host,
+                            err,
+                        )
 
                 frame = generate_effect_frame(
                     preset=preset,
@@ -186,37 +274,71 @@ class TwinklyRealtimeStreamer:
                     rt_version=rt_version,
                     bytes_per_led=bytes_per_led,
                 )
+                if self._consecutive_send_errors >= MAX_CONSECUTIVE_SEND_ERRORS:
+                    unexpected_failure = True
+                    self.state = RT_STATE_FAILED
+                    self.last_error = (
+                        f"Stopped RT stream after {self._consecutive_send_errors} consecutive UDP errors"
+                    )
+                    _LOGGER.warning("%s on %s", self.last_error, self.client.host)
+                    break
 
                 work_duration = time.monotonic() - now
                 await asyncio.sleep(max(0.005, frame_interval - work_duration))
         except asyncio.CancelledError:
             pass
         except Exception as err:
+            unexpected_failure = True
+            self.state = RT_STATE_FAILED
+            self.last_error = str(err)
             _LOGGER.warning("RT stream loop error on %s: %s", self.client.host, err)
         finally:
             self._running = False
+            self._close_socket()
+            if unexpected_failure:
+                self.active_preset = ""
+                fallback_mode = (
+                    self._previous_mode
+                    if self._previous_mode and self._previous_mode != "rt"
+                    else "off"
+                )
+                try:
+                    await self.client.set_mode(fallback_mode)
+                except TwinklyError:
+                    pass
 
-    async def stop(self, restore_mode: str | None = None) -> None:
-        """Stop the background UDP streaming loop."""
+    async def _stop_locked(self, restore_mode: str | None = None) -> None:
+        """Internal stop implementation (must be called under self._lock)."""
+        if self.state != RT_STATE_FAILED:
+            self.state = RT_STATE_STOPPING
         self._running = False
         self.active_preset = ""
-        if self._task is not None:
-            self._task.cancel()
+
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
                 pass
-            self._task = None
 
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
+        self._close_socket()
 
-        if restore_mode:
+        target_restore = restore_mode
+        if target_restore is None and self._previous_mode and self._previous_mode != "rt":
+            target_restore = self._previous_mode
+
+        if target_restore:
             try:
-                await self.client.set_mode(restore_mode)
+                await self.client.set_mode(target_restore)
             except TwinklyError:
                 pass
+
+        if self.state != RT_STATE_FAILED:
+            self.state = RT_STATE_STOPPED
+
+    async def stop(self, restore_mode: str | None = None) -> None:
+        """Stop the background UDP streaming loop and optionally restore operating mode."""
+        async with self._lock:
+            await self._stop_locked(restore_mode=restore_mode)

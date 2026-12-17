@@ -238,6 +238,19 @@ class TwinklyProPanel extends HTMLElement {
     }
   }
 
+  _esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  _safeColor(val, fallback = "#ff007f") {
+    return /^#[0-9a-fA-F]{6}$/.test(String(val || "")) ? String(val) : fallback;
+  }
+
   _replaceDevice(updated) {
     const idx = this._devices.findIndex((d) => d.entry_id === updated.entry_id);
     if (idx >= 0) {
@@ -783,15 +796,16 @@ class TwinklyProPanel extends HTMLElement {
                       ? `<span class="badge badge-slave">SLAVE</span>`
                       : `<span class="badge">Standalone</span>`;
                   return `
-                    <div class="device-item ${isSel ? "active" : ""}" data-select-entry="${d.entry_id}">
+                    <div class="device-item ${isSel ? "active" : ""}" data-select-entry="${this._esc(d.entry_id)}">
                       <div class="device-item-header">
-                        <span>${d.name || d.host}</span>
+                        <span>${this._esc(d.name || d.host)}</span>
                         ${roleBadge}
                       </div>
                       <div class="device-meta">
-                        <span>IP: ${d.host}</span>
-                        <span>• ${d.number_of_led} ${d.led_profile}</span>
-                        <span>• Режим: <b>${d.mode}</b></span>
+                        <span>IP: ${this._esc(d.host || "offline")}</span>
+                        <span>• ${Number(d.number_of_led) || 0} ${this._esc(d.led_profile || "RGB")}</span>
+                        <span>• Режим: <b>${this._esc(d.mode || "off")}</b></span>
+                        ${d.online === false ? `<span class="badge">Оффлайн</span>` : ""}
                         ${d.is_rt_streaming ? `<span class="badge badge-rt">LIVE UDP</span>` : ""}
                       </div>
                     </div>
@@ -803,7 +817,7 @@ class TwinklyProPanel extends HTMLElement {
 
           <div class="card">
             <div class="card-title">
-              <span>3D/2D Маппинг (${dev.number_of_led} диодов, ${dev.layout?.source || "2d"})</span>
+              <span>3D/2D Маппинг (${Number(dev.number_of_led) || 0} диодов, ${this._esc(dev.layout?.source || "2d")})</span>
               <label style="font-size:11px; cursor:pointer;">
                 <input type="checkbox" id="chk-autorotate" ${this._autoRotate ? "checked" : ""}/> Вращать 3D
               </label>
@@ -811,8 +825,8 @@ class TwinklyProPanel extends HTMLElement {
             <canvas id="led-preview-canvas" width="340" height="300"></canvas>
             <div style="margin-top:12px;">
               <div class="field">
-                <label>Яркость (${dev.brightness?.value ?? 100}%)</label>
-                <input type="range" id="quick-bri" min="0" max="100" value="${dev.brightness?.value ?? 100}" />
+                <label>Яркость (${Number(dev.brightness?.value ?? 100)}%)</label>
+                <input type="range" id="quick-bri" min="0" max="100" value="${Number(dev.brightness?.value ?? 100)}" />
               </div>
               <div class="btn-row" style="margin-top:10px;">
                 ${["off", "color", "movie", "playlist", "music", "rt"]
@@ -868,40 +882,40 @@ class TwinklyProPanel extends HTMLElement {
                 ${Object.entries(this._presets)
                   .map(
                     ([k, label]) =>
-                      `<option value="${k}" ${this._genPreset === k ? "selected" : ""}>${label}</option>`
+                      `<option value="${this._esc(k)}" ${this._genPreset === k ? "selected" : ""}>${this._esc(label)}</option>`
                   )
                   .join("")}
               </select>
             </div>
             <div class="field">
               <label>Название эффекта (для записи в память)</label>
-              <input type="text" id="gen-name" value="${this._genName}" maxlength="28" />
+              <input type="text" id="gen-name" value="${this._esc(this._genName)}" maxlength="28" />
             </div>
             <div class="field">
-              <label>Скорость анимации (${this._genSpeed}x)</label>
-              <input type="range" id="gen-speed" min="0.2" max="3.0" step="0.1" value="${this._genSpeed}" />
+              <label>Скорость анимации (${Number(this._genSpeed)}x)</label>
+              <input type="range" id="gen-speed" min="0.2" max="3.0" step="0.1" value="${Number(this._genSpeed)}" />
             </div>
             <div class="field">
-              <label>Масштаб волны (${this._genScale}x)</label>
-              <input type="range" id="gen-scale" min="0.3" max="3.0" step="0.1" value="${this._genScale}" />
+              <label>Масштаб волны (${Number(this._genScale)}x)</label>
+              <input type="range" id="gen-scale" min="0.3" max="3.0" step="0.1" value="${Number(this._genScale)}" />
             </div>
             <div class="field">
               <label>Основной цвет</label>
-              <input type="color" id="gen-c1" value="${this._genPrimary}" />
+              <input type="color" id="gen-c1" value="${this._safeColor(this._genPrimary, "#ff007f")}" />
             </div>
             <div class="field">
               <label>Вторичный цвет</label>
-              <input type="color" id="gen-c2" value="${this._genSecondary}" />
+              <input type="color" id="gen-c2" value="${this._safeColor(this._genSecondary, "#00e5ff")}" />
             </div>
             <div class="field">
               <label>Акцентный цвет</label>
-              <input type="color" id="gen-c3" value="${this._genTertiary}" />
+              <input type="color" id="gen-c3" value="${this._safeColor(this._genTertiary, "#7c00ff")}" />
             </div>
             <div class="field">
               <label>Частота кадров (FPS) и Длительность цикла (с)</label>
               <div style="display:flex; gap:8px;">
-                <input type="number" id="gen-fps" min="10" max="40" value="${this._genFps}" style="width:70px;" />
-                <input type="number" id="gen-dur" min="2" max="20" value="${this._genDuration}" style="width:70px;" />
+                <input type="number" id="gen-fps" min="5" max="60" value="${Number(this._genFps)}" style="width:70px;" />
+                <input type="number" id="gen-dur" min="1" max="30" value="${Number(this._genDuration)}" style="width:70px;" />
               </div>
             </div>
           </div>
@@ -931,22 +945,22 @@ class TwinklyProPanel extends HTMLElement {
               <div class="gallery-card">
                 <div>
                   <div style="display:flex; justify-content:space-between; align-items:center;">
-                    <strong>${item.name}</strong>
-                    <span class="badge">${item.category}</span>
+                    <strong>${this._esc(item.name)}</strong>
+                    <span class="badge">${this._esc(item.category)}</span>
                   </div>
                   <p style="font-size:12px; color:#94a3b8; margin:6px 0 10px;">
-                    ${item.description}
+                    ${this._esc(item.description)}
                   </p>
                   <div class="swatch-row">
-                    <span class="swatch" style="background:${item.params.primary_color}"></span>
-                    <span class="swatch" style="background:${item.params.secondary_color}"></span>
-                    <span class="swatch" style="background:${item.params.tertiary_color}"></span>
+                    <span class="swatch" style="background:${this._safeColor(item.params?.primary_color)}"></span>
+                    <span class="swatch" style="background:${this._safeColor(item.params?.secondary_color)}"></span>
+                    <span class="swatch" style="background:${this._safeColor(item.params?.tertiary_color)}"></span>
                   </div>
                 </div>
                 <div class="btn-row" style="margin-top:8px;">
-                  <button class="btn btn-sm" data-gallery-preview="${item.id}">Предпросмотр</button>
-                  <button class="btn btn-sm btn-accent" data-gallery-rt="${item.id}">Live UDP</button>
-                  <button class="btn btn-sm btn-primary" data-gallery-upload="${item.id}">В память</button>
+                  <button class="btn btn-sm" data-gallery-preview="${this._esc(item.id)}">Предпросмотр</button>
+                  <button class="btn btn-sm btn-accent" data-gallery-rt="${this._esc(item.id)}">Live UDP</button>
+                  <button class="btn btn-sm btn-primary" data-gallery-upload="${this._esc(item.id)}">В память</button>
                 </div>
               </div>
             `
@@ -980,10 +994,10 @@ class TwinklyProPanel extends HTMLElement {
                     .map(
                       (m) => `
                 <div style="background:#0f172a; border:1px solid #334155; border-radius:10px; padding:8px 12px; display:flex; align-items:center; gap:8px;">
-                  <span style="font-size:13px; font-weight:600;">#${m.id}: ${m.name}</span>
-                  <span class="badge">${m.frames_number}f @ ${m.fps}fps</span>
-                  <button class="btn btn-sm btn-accent" data-play-movie="${m.id}">▶</button>
-                  <button class="btn btn-sm" data-add-to-playlist="${m.unique_id}" data-movie-name="${m.name}">+ В очередь</button>
+                  <span style="font-size:13px; font-weight:600;">#${Number(m.id)}: ${this._esc(m.name)}</span>
+                  <span class="badge">${Number(m.frames_number)}f @ ${Number(m.fps)}fps</span>
+                  <button class="btn btn-sm btn-accent" data-play-movie="${Number(m.id)}">▶</button>
+                  <button class="btn btn-sm" data-add-to-playlist="${this._esc(m.unique_id)}" data-movie-name="${this._esc(m.name)}">+ В очередь</button>
                 </div>
               `
                     )
@@ -1018,9 +1032,9 @@ class TwinklyProPanel extends HTMLElement {
                     (item, idx) => `
                   <tr>
                     <td>${idx + 1}</td>
-                    <td><b>${item.name}</b> <span style="color:#64748b; font-size:11px;">(${item.unique_id.slice(0, 8)})</span></td>
+                    <td><b>${this._esc(item.name)}</b> <span style="color:#64748b; font-size:11px;">(${this._esc(String(item.unique_id || "").slice(0, 8))})</span></td>
                     <td>
-                      <input type="number" min="3" max="3600" value="${item.duration}" data-pl-dur="${idx}"
+                      <input type="number" min="3" max="3600" value="${Number(item.duration) || 30}" data-pl-dur="${idx}"
                         style="width:80px; padding:5px 8px; border-radius:6px; background:#0f172a; color:#fff; border:1px solid #475569;" />
                     </td>
                     <td>
@@ -1058,9 +1072,9 @@ class TwinklyProPanel extends HTMLElement {
               ${this._devices
                 .map(
                   (d) =>
-                    `<option value="${d.entry_id}" ${
+                    `<option value="${this._esc(d.entry_id)}" ${
                       this._groupMasterId === d.entry_id ? "selected" : ""
-                    }>${d.name} (${d.host}, ${d.number_of_led} LED)</option>`
+                    }>${this._esc(d.name)} (${this._esc(d.host)}, ${Number(d.number_of_led) || 0} LED)</option>`
                 )
                 .join("")}
             </select>
@@ -1073,10 +1087,10 @@ class TwinklyProPanel extends HTMLElement {
                 .map(
                   (d) => `
                   <label style="display:flex; align-items:center; gap:8px; color:#f8fafc; cursor:pointer;">
-                    <input type="checkbox" value="${d.entry_id}" class="chk-slave" ${
+                    <input type="checkbox" value="${this._esc(d.entry_id)}" class="chk-slave" ${
                       this._groupSlaveIds.has(d.entry_id) ? "checked" : ""
                     } />
-                    ${d.name} (${d.host}) — текущая роль: <b>${d.sync?.mode || "none"}</b>
+                    ${this._esc(d.name)} (${this._esc(d.host)}) — текущая роль: <b>${this._esc(d.sync?.mode || "none")}</b>
                   </label>
                 `
                 )
@@ -1115,8 +1129,8 @@ class TwinklyProPanel extends HTMLElement {
                 (dr) => `
               <button class="btn btn-sm ${
                 dev.music?.current_driver_id === dr.id ? "btn-primary" : ""
-              }" data-music-driver="${dr.id}" data-music-uid="${dr.unique_id}">
-                #${dr.id + 1}: ${dr.name}
+              }" data-music-driver="${Number(dr.id)}" data-music-uid="${this._esc(dr.unique_id)}">
+                #${Number(dr.id) + 1}: ${this._esc(dr.name)}
               </button>
             `
               )

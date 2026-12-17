@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from typing import Any
 
@@ -14,14 +15,19 @@ from custom_components.twinkly_pro.twinkly_client import (
     DeviceLayout,
     DiscoveredTwinklyDevice,
     GestaltInfo,
+    LedCoordinate,
     MoviesState,
     PlaylistState,
     SyncInfo,
+    TwinklyAuthError,
     TwinklyClient,
     TwinklyCloudClient,
+    TwinklyConnectionError,
+    TwinklyError,
     TwinklyRealtimeStreamer,
     compile_custom_frames_movie,
     compile_procedural_movie,
+    validate_effect_params,
 )
 from custom_components.twinkly_pro.twinkly_client.discovery import (
     _TwinklyDiscoveryProtocol,
@@ -719,6 +725,197 @@ async def test_gen2_garland_keeps_all_13_capabilities_when_sync_404() -> None:
     finally:
         await client.close()
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_connection_and_auth_errors_not_masked_as_off() -> None:
+    """Verify get_mode() and fetch_full_snapshot() propagate connection/auth errors instead of returning 'off'."""
+    dead_client = TwinklyClient(host="127.0.0.1", port=1, timeout=0.5)
+    try:
+        with pytest.raises(TwinklyConnectionError):
+            await dead_client.get_mode()
+    finally:
+        await dead_client.close()
+
+    # Also test /verify returning HTTP 401 raises TwinklyAuthError and clears tokens
+    async def handle_login(request: web.Request) -> web.Response:
+        return web.json_response({"authentication_token": "AAECAwQFBgc=", "code": 1000})
+
+    async def handle_verify_fail(request: web.Request) -> web.Response:
+        return web.Response(status=401, text="Bad challenge response")
+
+    app = web.Application()
+    app.router.add_post("/xled/v1/login", handle_login)
+    app.router.add_post("/xled/v1/verify", handle_verify_fail)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    auth_client = TwinklyClient(host="127.0.0.1", port=port)
+    try:
+        with pytest.raises(TwinklyAuthError):
+            await auth_client.authenticate()
+        assert auth_client.auth_token is None
+        assert auth_client.raw_token is None
+    finally:
+        await auth_client.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_401_refreshes_token_once() -> None:
+    """Verify concurrent 401 responses under _auth_lock only trigger one re-login."""
+    login_count = 0
+
+    async def handle_login(request: web.Request) -> web.Response:
+        nonlocal login_count
+        login_count += 1
+        tok = base64.b64encode(f"tok{login_count:05d}".encode()).decode()
+        return web.json_response({"authentication_token": tok, "code": 1000})
+
+    async def handle_verify(request: web.Request) -> web.Response:
+        return web.json_response({"code": 1000})
+
+    expected_tok = base64.b64encode(b"tok00002").decode()
+
+    async def handle_mode(request: web.Request) -> web.Response:
+        if request.headers.get("X-Auth-Token") != expected_tok:
+            return web.Response(status=401, text="Expired")
+        return web.json_response({"mode": "movie", "code": 1000})
+
+    app = web.Application()
+    app.router.add_post("/xled/v1/login", handle_login)
+    app.router.add_post("/xled/v1/verify", handle_verify)
+    app.router.add_get("/xled/v1/led/mode", handle_mode)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    client = TwinklyClient(host="127.0.0.1", port=port)
+    try:
+        await client.authenticate()
+        assert login_count == 1
+        modes = await asyncio.gather(
+            client.get_mode(), client.get_mode(), client.get_mode()
+        )
+        assert modes == ["movie", "movie", "movie"]
+        assert login_count == 2  # Only ONE re-login across all 3 concurrent 401s
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_set_sync_and_upload_movie_do_not_swallow_real_errors() -> None:
+    """Verify set_sync and upload_movie propagate 500/flash errors instead of blindly falling back."""
+    gen1_called = False
+
+    async def handle_gestalt(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "product_code": "TWS250SPP",
+                "fw_family": "G",
+                "number_of_led": 10,
+                "led_profile": "RGB",
+                "code": 1000,
+            }
+        )
+
+    async def handle_login(request: web.Request) -> web.Response:
+        return web.json_response({"authentication_token": "AAECAwQFBgc=", "code": 1000})
+
+    async def handle_verify(request: web.Request) -> web.Response:
+        return web.json_response({"code": 1000})
+
+    async def handle_sync_500(request: web.Request) -> web.Response:
+        return web.Response(status=500, text="Internal failure")
+
+    async def handle_movies_new_ok(request: web.Request) -> web.Response:
+        return web.json_response({"id": 1, "code": 1000})
+
+    async def handle_movies_full_507(request: web.Request) -> web.Response:
+        return web.Response(status=507, text="Flash Full")
+
+    async def handle_gen1_movie(request: web.Request) -> web.Response:
+        nonlocal gen1_called
+        gen1_called = True
+        return web.json_response({"code": 1000})
+
+    app = web.Application()
+    app.router.add_get("/xled/v1/gestalt", handle_gestalt)
+    app.router.add_post("/xled/v1/login", handle_login)
+    app.router.add_post("/xled/v1/verify", handle_verify)
+    app.router.add_post("/xled/v1/sync", handle_sync_500)
+    app.router.add_post("/xled/v1/movies/new", handle_movies_new_ok)
+    app.router.add_post("/xled/v1/movies/full", handle_movies_full_507)
+    app.router.add_post("/xled/v1/led/movie/full", handle_gen1_movie)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    client = TwinklyClient(host="127.0.0.1", port=port)
+    try:
+        with pytest.raises(TwinklyError) as exc_sync:
+            await client.set_sync(mode="master", group_uid="g1")
+        assert exc_sync.value.http_status == 500
+
+        with pytest.raises(TwinklyError) as exc_up:
+            await client.upload_movie("Test", b"\x00" * 30, frames_number=1, fps=10)
+        assert exc_up.value.http_status == 507
+        assert gen1_called is False
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+
+def test_movie_encoder_validation_and_full_uid_uniqueness() -> None:
+    """Verify full-payload UID hashing prevents collisions past 4KB and custom frame validation works."""
+    coords = DeviceLayout.create_default_tree_coordinates(40)
+    # 5s @ 20fps = 100 frames * 120 bytes = 12,000 bytes (> 4096 bytes)
+    _, count1, uid1 = compile_procedural_movie(
+        "rainbow_wave", coords, duration_seconds=5.0, fps=20
+    )
+    _, count2, uid2 = compile_procedural_movie(
+        "rainbow_wave", coords, duration_seconds=10.0, fps=20
+    )
+    assert count1 == 100
+    assert count2 == 200
+    assert uid1 != uid2
+
+    # Custom frame validation rejects mismatched LED counts
+    with pytest.raises(ValueError):
+        compile_custom_frames_movie([], bytes_per_led=3)
+    with pytest.raises(ValueError):
+        compile_custom_frames_movie([[[1, 2, 3]]], bytes_per_led=3, expected_led_count=5)
+
+    # Effect param clamping handles invalid/NaN values safely
+    cleaned = validate_effect_params(
+        {"speed": float("nan"), "scale": 99.0, "primary_color": "invalid"}
+    )
+    assert cleaned["speed"] == 1.0
+    assert cleaned["scale"] == 5.0
+    assert cleaned["primary_color"] == "#ff007f"
+
+    # UDP v3 fragment overflow raises ValueError rather than wrapping byte
+    with pytest.raises(ValueError):
+        TwinklyRealtimeStreamer.build_v3_packets(b"\x01" * 8, b"\x00" * (257 * 900))
+
+
+def test_discovery_ip_validation() -> None:
+    """Verify discovery protocol rejects multicast and unspecified IPs."""
+    proto = _TwinklyDiscoveryProtocol()
+    proto.datagram_received(b"\x00\x00\x00\x00OKBad", ("224.0.0.1", 5555))
+    proto.datagram_received(b"\x00\x00\x00\x00OKZero", ("0.0.0.0", 5555))
+    proto.datagram_received(b"\x91\x01\xa8\xc0OKTree\x00", ("192.168.1.145", 5555))
+    assert proto.found_hosts == {"192.168.1.145": "Tree"}
+
 
 
 

@@ -34,9 +34,17 @@ from .models import (
     TwinklyDeviceSnapshot,
 )
 from .movie_encoder import (
+    KNOWN_PRESETS,
+    MAX_DURATION,
+    MAX_FPS,
+    MAX_FRAMES,
+    MIN_DURATION,
+    MIN_FPS,
     compile_custom_frames_movie,
     compile_procedural_movie,
     generate_effect_frame,
+    validate_effect_params,
+    validate_movie_timing,
 )
 from .rt_udp import TwinklyRealtimeStreamer
 
@@ -49,7 +57,13 @@ __all__ = [
     "DeviceLayout",
     "DiscoveredTwinklyDevice",
     "GestaltInfo",
+    "KNOWN_PRESETS",
     "LedCoordinate",
+    "MAX_DURATION",
+    "MAX_FPS",
+    "MAX_FRAMES",
+    "MIN_DURATION",
+    "MIN_FPS",
     "MovieEntry",
     "MoviesState",
     "MusicDriver",
@@ -70,4 +84,6 @@ __all__ = [
     "compile_custom_frames_movie",
     "compile_procedural_movie",
     "generate_effect_frame",
+    "validate_effect_params",
+    "validate_movie_timing",
 ]

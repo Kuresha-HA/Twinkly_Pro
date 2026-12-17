@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import logging
+import time
 from typing import Any
 import uuid
 
@@ -14,6 +16,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
+    BUILTIN_EFFECT_PRESETS,
     CONF_DEVICE_NAME,
     CONF_DEVICES,
     CONF_GROUP_UID,
@@ -41,6 +44,7 @@ from .twinkly_client import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_LAN_DISCOVERY_COOLDOWN = 120.0  # seconds between UDP broadcast retries for offline devices
 
 
 def get_entry_coordinators(
@@ -83,6 +87,10 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         session = async_get_clientsession(hass)
         self.client = TwinklyClient(host=host or "127.0.0.1", session=session)
         self.streamer = TwinklyRealtimeStreamer(self.client)
+        self._cmd_lock = asyncio.Lock()
+        self._last_lan_discovery: float = 0.0
+        self._force_catalog_refresh: bool = False
+        self.last_error: str | None = None
 
         super().__init__(
             hass,
@@ -190,7 +198,7 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
             configuration_url=config_url,
         )
 
-    def get_target_coordinator(self) -> TwinklyProCoordinator:
+    def get_target_coordinator(self, strict: bool = False) -> TwinklyProCoordinator:
         """Return the Master coordinator if this device is a Slave in a synced group."""
         if not self.data or not self.data.sync.is_slave:
             return self
@@ -205,38 +213,58 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         for other in coordinators.values():
             if other is self or not other.data:
                 continue
-            if master_uid and other.data.gestalt.uuid == master_uid:
-                return other
-            if (
-                group_uid
+            is_match = (
+                bool(master_uid) and other.data.gestalt.uuid == master_uid
+            ) or (
+                bool(group_uid)
                 and other.data.sync.group_uid == group_uid
                 and other.data.sync.is_master
-            ):
+            )
+            if is_match:
+                if strict and not other.data.online:
+                    raise TwinklyError(
+                        f"Master controller '{other.data.gestalt.device_name}' is offline"
+                    )
                 return other
 
+        if strict:
+            raise TwinklyError(
+                "Master controller for this sync group is missing or unavailable"
+            )
         return self
 
     async def _async_try_resolve_missing_host(self) -> bool:
-        """Attempt to find local IP via UDP 5555 broadcast if device was added from Cloud without IP."""
-        target_mac = str(self.device_config.get(CONF_MAC, "")).lower()
-        target_name = str(self.device_config.get(CONF_DEVICE_NAME, "")).lower()
+        """Attempt to find local IP via UDP 5555 broadcast (rate-limited, strictly matched by MAC/UUID)."""
+        now = time.monotonic()
+        if self._last_lan_discovery and (now - self._last_lan_discovery) < _LAN_DISCOVERY_COOLDOWN:
+            return False
+        self._last_lan_discovery = now
+
+        target_mac = str(self.device_config.get(CONF_MAC, "")).lower().strip()
+        target_uuid = (
+            self.data.gestalt.uuid.lower().strip()
+            if self.data and self.data.gestalt.uuid
+            else ""
+        )
+        if not target_mac and not target_uuid:
+            return False
+
         lan_hosts = await async_discover_lan_hosts(timeout=1.0)
         session = async_get_clientsession(self.hass)
 
-        for ip, adv_name in lan_hosts.items():
-            if target_name and adv_name.lower() == target_name:
-                self.update_host(ip)
-                return True
+        for ip in lan_hosts:
             probed = await async_probe_discovered_host(ip, session=session)
-            if probed and target_mac and probed.unique_id == target_mac:
-                self.update_host(ip)
+            if not probed:
+                continue
+            mac_match = bool(target_mac) and probed.unique_id == target_mac
+            uuid_match = bool(target_uuid) and probed.uuid.lower().strip() == target_uuid
+            if mac_match or uuid_match:
+                await self.async_update_host(ip)
                 return True
         return False
 
-    def update_host(self, new_host: str) -> None:
-        """Update device IP address dynamically when discovered on LAN."""
-        if not new_host or new_host == self.host:
-            return
+    def _apply_new_host(self, new_host: str) -> None:
+        """Update client, host config, and ConfigEntry data after old streamer is closed."""
         self.host = new_host
         self.device_config[CONF_HOST] = new_host
         session = async_get_clientsession(self.hass)
@@ -256,22 +284,45 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
             new_data[CONF_HOST] = new_host
         self.hass.config_entries.async_update_entry(self.entry, data=new_data)
 
+    def update_host(self, new_host: str) -> None:
+        """Update device IP address synchronously (safely closing previous streamer/socket)."""
+        if not new_host or new_host == self.host:
+            return
+        self.streamer.close_sync()
+        self._apply_new_host(new_host)
+
+    async def async_update_host(self, new_host: str) -> None:
+        """Update device IP address asynchronously after gracefully stopping active RT stream."""
+        if not new_host or new_host == self.host:
+            return
+        await self.streamer.stop()
+        self._apply_new_host(new_host)
+
     async def _async_update_data(self) -> TwinklyDeviceSnapshot:
-        """Fetch latest device state from the Twinkly controller (gracefully handles offline Cloud devices)."""
+        """Fetch latest device state from the Twinkly controller (gracefully handles offline devices)."""
         if not self.host:
             resolved = await self._async_try_resolve_missing_host()
             if not resolved:
                 return self._build_offline_snapshot()
 
+        force_cat = self._force_catalog_refresh
+        self._force_catalog_refresh = False
+
         try:
-            snapshot = await self.client.fetch_full_snapshot()
+            snapshot = await self.client.fetch_full_snapshot(
+                force_catalog_refresh=force_cat
+            )
             snapshot.is_rt_streaming = self.streamer.is_streaming
             snapshot.active_rt_preset = self.streamer.active_preset
+            self.last_error = None
             return snapshot
-        except TwinklyError:
-            # Return offline snapshot with cached metadata instead of crashing setup
+        except TwinklyError as err:
+            self.last_error = str(err)
+            # Keep last known operating state while clearly flagging offline (never overwrite mode to 'off')
             if self.data is not None:
                 self.data.online = False
+                self.data.is_rt_streaming = self.streamer.is_streaming
+                self.data.active_rt_preset = self.streamer.active_preset
                 return self.data
             return self._build_offline_snapshot()
 
@@ -280,27 +331,29 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         await self.streamer.stop()
 
     # -------------------------------------------------------------------------
-    # High-level actions with automatic Master routing
+    # High-level actions with serialization lock & strict Master routing
     # -------------------------------------------------------------------------
 
     async def async_set_mode(self, mode: str) -> None:
         """Set operating mode (routes to Master if device is Slave)."""
-        target = self.get_target_coordinator()
+        target = self.get_target_coordinator(strict=True)
         if not target.host:
-            return
-        if mode != "rt" and target.streamer.is_streaming:
-            await target.streamer.stop()
-        await target.client.set_mode(mode)
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            if mode != "rt" and target.streamer.is_streaming:
+                await target.streamer.stop()
+            await target.client.set_mode(mode)
         await target.async_request_refresh()
         if target is not self:
             await self.async_request_refresh()
 
     async def async_set_brightness(self, value_0_100: int) -> None:
         """Set brightness 0..100 (routes to Master if device is Slave)."""
-        target = self.get_target_coordinator()
+        target = self.get_target_coordinator(strict=True)
         if not target.host:
-            return
-        await target.client.set_brightness(value_0_100, enabled=True)
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            await target.client.set_brightness(value_0_100, enabled=True)
         await target.async_request_refresh()
 
     async def async_set_color(
@@ -311,43 +364,46 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         white: int | None = None,
     ) -> None:
         """Set static RGB/RGBW color (routes to Master if device is Slave)."""
-        target = self.get_target_coordinator()
+        target = self.get_target_coordinator(strict=True)
         if not target.host:
-            return
-        if target.streamer.is_streaming:
-            await target.streamer.stop()
-        await target.client.set_color(
-            red=red,
-            green=green,
-            blue=blue,
-            white=white,
-            switch_to_color_mode=True,
-        )
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            if target.streamer.is_streaming:
+                await target.streamer.stop()
+            await target.client.set_color(
+                red=red,
+                green=green,
+                blue=blue,
+                white=white,
+                switch_to_color_mode=True,
+            )
         await target.async_request_refresh()
 
     async def async_select_movie(self, movie_id: int) -> None:
         """Activate a movie stored in flash memory."""
-        target = self.get_target_coordinator()
+        target = self.get_target_coordinator(strict=True)
         if not target.host:
-            return
-        if target.streamer.is_streaming:
-            await target.streamer.stop()
-        await target.client.set_current_movie(movie_id, switch_mode=True)
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            if target.streamer.is_streaming:
+                await target.streamer.stop()
+            await target.client.set_current_movie(movie_id, switch_mode=True)
         await target.async_request_refresh()
 
     async def async_select_playlist_item(self, item_id: int) -> None:
         """Activate a specific playlist entry by index."""
-        target = self.get_target_coordinator()
+        target = self.get_target_coordinator(strict=True)
         if not target.host:
-            return
-        if target.streamer.is_streaming:
-            await target.streamer.stop()
-        await target.client.set_current_playlist_item(item_id)
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            if target.streamer.is_streaming:
+                await target.streamer.stop()
+            await target.client.set_current_playlist_item(item_id)
         await target.async_request_refresh()
 
     async def async_step_playlist_or_movie(self, step: int = 1) -> None:
         """Advance to the next (+1) or previous (-1) playlist item or movie."""
-        target = self.get_target_coordinator()
+        target = self.get_target_coordinator(strict=True)
         snap = target.data
         if not snap or not target.host:
             return
@@ -369,16 +425,17 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         self, driver_id: int, unique_id: str = ""
     ) -> None:
         """Select a Twinkly Music driver and switch to music mode."""
-        target = self.get_target_coordinator()
+        target = self.get_target_coordinator(strict=True)
         if not target.host:
-            return
-        if target.streamer.is_streaming:
-            await target.streamer.stop()
-        await target.client.set_music_driver(
-            driver_id=driver_id,
-            unique_id=unique_id or None,
-            activate_music_mode=True,
-        )
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            if target.streamer.is_streaming:
+                await target.streamer.stop()
+            await target.client.set_music_driver(
+                driver_id=driver_id,
+                unique_id=unique_id or None,
+                activate_music_mode=True,
+            )
         await target.async_request_refresh()
 
     async def async_set_mic_sensitivity(self, sensitivity_0_100: int) -> None:
@@ -387,14 +444,8 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         if self.data:
             self.data.music.sensitivity = clamped
         if self.host:
-            try:
-                await self.client._request(
-                    "POST",
-                    "music/sensitivity",
-                    json_data={"sensitivity": clamped},
-                )
-            except TwinklyError:
-                pass
+            async with self._cmd_lock:
+                await self.client.set_music_sensitivity(clamped)
         self.async_update_listeners()
 
     async def async_step_music_driver(self, step: int = 1) -> None:
@@ -420,18 +471,32 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         params: dict[str, Any] | None = None,
     ) -> None:
         """Start live UDP Real-Time procedural streaming on this controller."""
-        target = self.get_target_coordinator()
+        if preset not in BUILTIN_EFFECT_PRESETS:
+            raise ValueError(f"Unknown effect preset '{preset}'")
+        target = self.get_target_coordinator(strict=True)
         if not target.host:
-            return
-        await target.streamer.start_effect_stream(preset=preset, fps=fps, params=params)
+            raise TwinklyError("Device is offline (no IP address)")
+        prev_mode = (
+            target.data.mode
+            if target.data and target.data.mode and target.data.mode != "rt"
+            else None
+        )
+        async with target._cmd_lock:
+            await target.streamer.start_effect_stream(
+                preset=preset,
+                fps=fps,
+                params=params,
+                previous_mode=prev_mode,
+            )
         await target.async_request_refresh()
 
-    async def async_stop_rt_effect(self, restore_mode: str = "movie") -> None:
-        """Stop live UDP Real-Time streaming."""
-        target = self.get_target_coordinator()
+    async def async_stop_rt_effect(self, restore_mode: str | None = None) -> None:
+        """Stop live UDP Real-Time streaming and restore previous mode."""
+        target = self.get_target_coordinator(strict=True)
         if not target.host:
             return
-        await target.streamer.stop(restore_mode=restore_mode)
+        async with target._cmd_lock:
+            await target.streamer.stop(restore_mode=restore_mode)
         await target.async_request_refresh()
 
     async def async_upload_generated_movie(
@@ -444,31 +509,37 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         activate: bool = True,
     ) -> int:
         """Compile a 2D/3D procedural movie for this device's LED layout and upload to flash."""
-        target = self.get_target_coordinator()
-        if target.streamer.is_streaming:
-            await target.streamer.stop()
+        if preset not in BUILTIN_EFFECT_PRESETS:
+            raise ValueError(f"Unknown effect preset '{preset}'")
+        target = self.get_target_coordinator(strict=True)
+        if not target.host:
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            if target.streamer.is_streaming:
+                await target.streamer.stop()
 
-        gestalt = await target.client.get_gestalt()
-        layout = await target.client.get_layout()
+            gestalt = await target.client.get_gestalt()
+            layout = await target.client.get_layout()
 
-        raw_bytes, frames_count, uid = compile_procedural_movie(
-            preset=preset,
-            coordinates=layout.coordinates,
-            duration_seconds=duration_seconds,
-            fps=fps,
-            bytes_per_led=gestalt.bytes_per_led,
-            params=params,
-            color_profile=gestalt.led_profile,
-        )
-        movie_id = await target.client.upload_movie(
-            name=name,
-            raw_frames=raw_bytes,
-            frames_number=frames_count,
-            fps=fps,
-            leds_per_frame=gestalt.number_of_led,
-            unique_id=uid,
-            activate=activate,
-        )
+            raw_bytes, frames_count, uid = compile_procedural_movie(
+                preset=preset,
+                coordinates=layout.coordinates,
+                duration_seconds=duration_seconds,
+                fps=fps,
+                bytes_per_led=gestalt.bytes_per_led,
+                params=params,
+                color_profile=gestalt.led_profile,
+            )
+            movie_id = await target.client.upload_movie(
+                name=name,
+                raw_frames=raw_bytes,
+                frames_number=frames_count,
+                fps=fps,
+                leds_per_frame=gestalt.number_of_led,
+                unique_id=uid,
+                activate=activate,
+            )
+            target._force_catalog_refresh = True
         await target.async_request_refresh()
         return movie_id
 
@@ -480,22 +551,28 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         activate: bool = True,
     ) -> int:
         """Compile custom RGB frames sent from Twinkly Studio UI and upload to flash."""
-        target = self.get_target_coordinator()
-        if target.streamer.is_streaming:
-            await target.streamer.stop()
+        target = self.get_target_coordinator(strict=True)
+        if not target.host:
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            if target.streamer.is_streaming:
+                await target.streamer.stop()
 
-        gestalt = await target.client.get_gestalt()
-        raw_bytes, frames_count = compile_custom_frames_movie(
-            frames_rgb, bytes_per_led=gestalt.bytes_per_led
-        )
-        movie_id = await target.client.upload_movie(
-            name=name,
-            raw_frames=raw_bytes,
-            frames_number=frames_count,
-            fps=fps,
-            leds_per_frame=gestalt.number_of_led,
-            unique_id=str(uuid.uuid4()),
-            activate=activate,
-        )
+            gestalt = await target.client.get_gestalt()
+            raw_bytes, frames_count = compile_custom_frames_movie(
+                frames_rgb,
+                bytes_per_led=gestalt.bytes_per_led,
+                expected_led_count=gestalt.number_of_led or None,
+            )
+            movie_id = await target.client.upload_movie(
+                name=name,
+                raw_frames=raw_bytes,
+                frames_number=frames_count,
+                fps=fps,
+                leds_per_frame=gestalt.number_of_led,
+                unique_id=str(uuid.uuid4()),
+                activate=activate,
+            )
+            target._force_catalog_refresh = True
         await target.async_request_refresh()
         return movie_id

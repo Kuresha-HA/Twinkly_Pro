@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import ipaddress
 import logging
 import socket
 from typing import Any
@@ -96,7 +97,14 @@ class _TwinklyDiscoveryProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
         """Parse UDP discovery response packet from a Twinkly device."""
-        host_ip = str(addr[0])
+        host_ip = str(addr[0]).strip()
+        try:
+            ip_obj = ipaddress.ip_address(host_ip)
+            if ip_obj.is_multicast or ip_obj.is_unspecified:
+                return
+        except ValueError:
+            return
+
         if len(data) >= 6 and data[4:6] == b"OK":
             raw_name = data[6:].split(b"\x00", 1)[0]
             try:
@@ -201,10 +209,15 @@ async def async_discover_twinkly_devices(
     if not lan_hosts:
         return []
 
-    tasks = [
-        async_probe_discovered_host(ip, session=session, fallback_name=adv_name)
-        for ip, adv_name in lan_hosts.items()
-    ]
+    sem = asyncio.Semaphore(8)
+
+    async def _bounded_probe(ip: str, adv_name: str) -> DiscoveredTwinklyDevice | None:
+        async with sem:
+            return await async_probe_discovered_host(
+                ip, session=session, fallback_name=adv_name
+            )
+
+    tasks = [_bounded_probe(ip, adv_name) for ip, adv_name in lan_hosts.items()]
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
     devices: list[DiscoveredTwinklyDevice] = []

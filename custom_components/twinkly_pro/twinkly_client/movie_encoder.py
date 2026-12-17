@@ -4,10 +4,76 @@ from __future__ import annotations
 
 import colorsys
 import hashlib
+import json
 import math
 from typing import Any
 
 from .models import LedCoordinate
+
+MIN_FPS = 5
+MAX_FPS = 60
+MIN_DURATION = 0.5
+MAX_DURATION = 30.0
+MAX_FRAMES = 600
+MAX_CUSTOM_FRAMES_BYTES = 8 * 1024 * 1024  # 8 MB safety budget
+
+KNOWN_PRESETS: frozenset[str] = frozenset(
+    {
+        "rainbow_wave",
+        "gradient_flow",
+        "plasma_2d",
+        "sparkle_twinkle",
+        "fire_flame",
+        "equalizer_bars",
+        "matrix_rain",
+        "aurora_borealis",
+    }
+)
+
+
+def _safe_bounded_float(val: Any, default: float, lo: float, hi: float) -> float:
+    """Parse float and clamp to [lo, hi], returning default on invalid or non-finite values."""
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _normalize_hex(val: Any, default: str) -> str:
+    """Normalize color value into canonical #rrggbb hex string."""
+    if not isinstance(val, str):
+        return default
+    clean = val.strip().lstrip("#")
+    if len(clean) == 6:
+        try:
+            int(clean, 16)
+            return f"#{clean.lower()}"
+        except ValueError:
+            pass
+    return default
+
+
+def validate_effect_params(params: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate and clamp user-supplied effect generator parameters."""
+    cfg = params if isinstance(params, dict) else {}
+    return {
+        "speed": _safe_bounded_float(cfg.get("speed", 1.0), 1.0, 0.1, 5.0),
+        "scale": _safe_bounded_float(cfg.get("scale", 1.0), 1.0, 0.1, 5.0),
+        "primary_color": _normalize_hex(cfg.get("primary_color"), "#ff007f"),
+        "secondary_color": _normalize_hex(cfg.get("secondary_color"), "#00e5ff"),
+        "tertiary_color": _normalize_hex(cfg.get("tertiary_color"), "#7c00ff"),
+    }
+
+
+def validate_movie_timing(duration_seconds: float, fps: int) -> tuple[float, int, int]:
+    """Validate and clamp (duration_seconds, fps, frames_count) for movie compilation."""
+    clean_fps = max(MIN_FPS, min(MAX_FPS, int(_safe_bounded_float(fps, 20.0, MIN_FPS, MAX_FPS))))
+    clean_dur = _safe_bounded_float(duration_seconds, 6.0, MIN_DURATION, MAX_DURATION)
+    frames_count = max(10, min(MAX_FRAMES, int(round(clean_dur * clean_fps))))
+    return clean_dur, clean_fps, frames_count
 
 
 def _hsv_to_rgb_bytes(h: float, s: float, v: float, bytes_per_led: int = 3) -> bytes:
@@ -105,12 +171,12 @@ def generate_effect_frame(
 
     `phase` progresses continuously (e.g., 0.0 -> 1.0 per cycle).
     """
-    cfg = params or {}
-    speed = float(cfg.get("speed", 1.0))
-    scale = float(cfg.get("scale", 1.0))
-    primary_rgb = _hex_to_rgb(str(cfg.get("primary_color", "#ff007f")), (255, 0, 127))
-    secondary_rgb = _hex_to_rgb(str(cfg.get("secondary_color", "#00e5ff")), (0, 229, 255))
-    tertiary_rgb = _hex_to_rgb(str(cfg.get("tertiary_color", "#7c00ff")), (124, 0, 255))
+    cfg = validate_effect_params(params)
+    speed = cfg["speed"]
+    scale = cfg["scale"]
+    primary_rgb = _hex_to_rgb(cfg["primary_color"], (255, 0, 127))
+    secondary_rgb = _hex_to_rgb(cfg["secondary_color"], (0, 229, 255))
+    tertiary_rgb = _hex_to_rgb(cfg["tertiary_color"], (124, 0, 255))
 
     t = phase * speed
     buf = bytearray()
@@ -241,7 +307,8 @@ def compile_procedural_movie(
 
     Returns `(raw_buffer, frames_count, deterministic_unique_id)`.
     """
-    frames_count = max(10, min(600, int(duration_seconds * fps)))
+    clean_params = validate_effect_params(params)
+    _, clean_fps, frames_count = validate_movie_timing(duration_seconds, fps)
     normalized = _normalize_coordinates(coordinates)
     if not normalized:
         normalized = [(0.5, i / 99.0, 0.5) for i in range(100)]
@@ -254,13 +321,29 @@ def compile_procedural_movie(
             normalized_coords=normalized,
             phase=phase,
             bytes_per_led=bytes_per_led,
-            params=params,
+            params=clean_params,
             color_profile=color_profile,
         )
         full_buffer.extend(frame_bytes)
 
     raw_bytes = bytes(full_buffer)
-    digest = hashlib.sha256(raw_bytes[:4096] + preset.encode("utf-8")).hexdigest()
+    hasher = hashlib.sha256()
+    hasher.update(raw_bytes)
+    meta_blob = json.dumps(
+        {
+            "v": 2,
+            "preset": preset,
+            "fps": clean_fps,
+            "frames": frames_count,
+            "leds": len(normalized),
+            "bpl": bytes_per_led,
+            "profile": color_profile.upper(),
+            "params": clean_params,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    hasher.update(meta_blob)
+    digest = hasher.hexdigest()
     # Format as UUID string
     uid = f"{digest[0:8]}-{digest[8:12]}-4{digest[13:16]}-a{digest[17:20]}-{digest[20:32]}"
     return raw_bytes, frames_count, uid
@@ -269,13 +352,39 @@ def compile_procedural_movie(
 def compile_custom_frames_movie(
     frames_rgb: list[list[list[int]]],
     bytes_per_led: int = 3,
+    expected_led_count: int | None = None,
 ) -> tuple[bytes, int]:
     """Compile a user-created frame array from the Web Panel into a binary .movie buffer.
 
     `frames_rgb` is a list of frames, where each frame is a list of `[R, G, B]` (or `[R, G, B, W]`) per LED.
     """
+    if not frames_rgb:
+        raise ValueError("frames_rgb cannot be empty")
+    if len(frames_rgb) > MAX_FRAMES:
+        raise ValueError(f"Too many frames ({len(frames_rgb)} > {MAX_FRAMES})")
+    if bytes_per_led not in (3, 4):
+        raise ValueError(f"Unsupported bytes_per_led={bytes_per_led}; expected 3 or 4")
+
+    first_len = len(frames_rgb[0])
+    if first_len <= 0:
+        raise ValueError("Each frame must contain at least 1 LED pixel")
+    if expected_led_count is not None and first_len != expected_led_count:
+        raise ValueError(
+            f"Frame LED count ({first_len}) does not match device LED count ({expected_led_count})"
+        )
+
+    total_estimated = len(frames_rgb) * first_len * bytes_per_led
+    if total_estimated > MAX_CUSTOM_FRAMES_BYTES:
+        raise ValueError(
+            f"Compiled movie exceeds memory budget ({total_estimated} bytes > {MAX_CUSTOM_FRAMES_BYTES})"
+        )
+
     buf = bytearray()
-    for frame in frames_rgb:
+    for idx, frame in enumerate(frames_rgb):
+        if len(frame) != first_len:
+            raise ValueError(
+                f"Inconsistent LED count at frame {idx}: got {len(frame)}, expected {first_len}"
+            )
         for pixel in frame:
             r = max(0, min(255, int(pixel[0]))) if len(pixel) > 0 else 0
             g = max(0, min(255, int(pixel[1]))) if len(pixel) > 1 else 0

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import logging
 import os
+import time
 import uuid
 from typing import Any
 
@@ -31,6 +32,22 @@ _LOGGER = logging.getLogger(__name__)
 
 class TwinklyError(Exception):
     """Base exception for Twinkly API errors."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        http_status: int | None = None,
+        xled_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.xled_code = xled_code
+
+    @property
+    def is_unsupported(self) -> bool:
+        """Return True if the controller explicitly reported this endpoint/feature as unsupported."""
+        return self.http_status in (404, 405, 501) or self.xled_code in (1104,)
 
 
 class TwinklyConnectionError(TwinklyError):
@@ -67,6 +84,11 @@ class TwinklyClient:
         self._cached_gestalt: GestaltInfo | None = None
         self._cached_fw_version: str | None = None
         self._cached_layout: DeviceLayout | None = None
+        self._cached_movies: MoviesState = MoviesState()
+        self._cached_playlist: PlaylistState = PlaylistState()
+        self._cached_music: MusicState = MusicState()
+        self._last_catalog_refresh: float = 0.0
+        self._catalog_refresh_interval: float = 60.0
         self._probed_features: dict[str, bool] = {}
         self._software_sync: SyncInfo = SyncInfo()
 
@@ -92,9 +114,23 @@ class TwinklyClient:
         if self._owns_session and self._session and not self._session.closed:
             await self._session.close()
 
-    async def authenticate(self) -> str:
+    def _clear_tokens(self) -> None:
+        """Clear cached authentication tokens."""
+        self._auth_token = None
+        self._raw_token = None
+
+    async def authenticate(self, _failed_token: str | None = None) -> str:
         """Perform challenge-response login and verification against /xled/v1/login."""
         async with self._auth_lock:
+            # If another concurrent coroutine already refreshed the token since `_failed_token`, reuse it
+            if (
+                _failed_token is not None
+                and self._auth_token is not None
+                and self._auth_token != _failed_token
+            ):
+                return self._auth_token
+
+            self._clear_tokens()
             session = await self._ensure_session()
             challenge_bytes = os.urandom(32)
             challenge_b64 = base64.b64encode(challenge_bytes).decode("ascii")
@@ -107,7 +143,8 @@ class TwinklyClient:
                 ) as resp:
                     if resp.status != 200:
                         raise TwinklyAuthError(
-                            f"Login failed on {self.host} with HTTP {resp.status}"
+                            f"Login failed on {self.host} with HTTP {resp.status}",
+                            http_status=resp.status,
                         )
                     data = await resp.json(content_type=None)
             except (aiohttp.ClientError, asyncio.TimeoutError) as err:
@@ -115,17 +152,24 @@ class TwinklyClient:
                     f"Cannot connect to Twinkly at {self.host}: {err}"
                 ) from err
 
+            if not isinstance(data, dict) or data.get("code", 1000) != 1000:
+                code = data.get("code") if isinstance(data, dict) else None
+                raise TwinklyAuthError(
+                    f"Login rejected by {self.host}: {data}",
+                    xled_code=code if isinstance(code, int) else None,
+                )
+
             token = data.get("authentication_token")
             if not token:
                 raise TwinklyAuthError(
                     f"No authentication_token returned by {self.host}: {data}"
                 )
 
-            self._auth_token = str(token)
+            candidate_token = str(token)
             try:
-                self._raw_token = base64.b64decode(self._auth_token)
+                candidate_raw = base64.b64decode(candidate_token)
             except Exception:
-                self._raw_token = self._auth_token.encode("utf-8")[:8].ljust(8, b"\x00")
+                candidate_raw = candidate_token.encode("utf-8")[:8].ljust(8, b"\x00")
 
             challenge_response = data.get("challenge-response")
             verify_payload: dict[str, Any] = {}
@@ -135,21 +179,36 @@ class TwinklyClient:
             try:
                 async with session.post(
                     f"{self.base_url}/verify",
-                    headers={"X-Auth-Token": self._auth_token},
+                    headers={"X-Auth-Token": candidate_token},
                     json=verify_payload,
                     timeout=self._timeout,
                 ) as verify_resp:
                     if verify_resp.status != 200:
-                        _LOGGER.debug(
-                            "Verify returned HTTP %s on %s, proceeding with token",
-                            verify_resp.status,
-                            self.host,
+                        self._clear_tokens()
+                        raise TwinklyAuthError(
+                            f"Token verification failed on {self.host} with HTTP {verify_resp.status}",
+                            http_status=verify_resp.status,
                         )
+                    try:
+                        verify_data = await verify_resp.json(content_type=None)
+                    except Exception:
+                        verify_data = {"code": 1000}
+                    if isinstance(verify_data, dict):
+                        v_code = verify_data.get("code", 1000)
+                        if v_code != 1000:
+                            self._clear_tokens()
+                            raise TwinklyAuthError(
+                                f"Token verification rejected on {self.host} with XLED code {v_code}",
+                                xled_code=v_code if isinstance(v_code, int) else None,
+                            )
             except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+                self._clear_tokens()
                 raise TwinklyConnectionError(
                     f"Failed during token verification on {self.host}: {err}"
                 ) from err
 
+            self._auth_token = candidate_token
+            self._raw_token = candidate_raw
             return self._auth_token
 
     async def _request(
@@ -168,9 +227,10 @@ class TwinklyClient:
         if authenticated and not self._auth_token:
             await self.authenticate()
 
+        used_token = self._auth_token if authenticated else None
         headers: dict[str, str] = {}
-        if authenticated and self._auth_token:
-            headers["X-Auth-Token"] = self._auth_token
+        if authenticated and used_token:
+            headers["X-Auth-Token"] = used_token
         if content_type:
             headers["Content-Type"] = content_type
 
@@ -185,24 +245,39 @@ class TwinklyClient:
                 data=raw_data,
                 timeout=self._timeout,
             ) as resp:
-                if resp.status == 401 and authenticated and retry_auth:
-                    _LOGGER.debug("Token expired on %s, re-authenticating", self.host)
-                    self._auth_token = None
-                    await self.authenticate()
-                    return await self._request(
-                        method,
-                        endpoint,
-                        json_data=json_data,
-                        raw_data=raw_data,
-                        content_type=content_type,
-                        authenticated=authenticated,
-                        retry_auth=False,
+                if resp.status == 401 and authenticated:
+                    if retry_auth:
+                        _LOGGER.debug(
+                            "Token expired (HTTP 401) on %s, re-authenticating", self.host
+                        )
+                        await self.authenticate(_failed_token=used_token)
+                        return await self._request(
+                            method,
+                            endpoint,
+                            json_data=json_data,
+                            raw_data=raw_data,
+                            content_type=content_type,
+                            authenticated=authenticated,
+                            retry_auth=False,
+                        )
+                    self._clear_tokens()
+                    raise TwinklyAuthError(
+                        f"HTTP 401 Unauthorized on {method} {endpoint} ({self.host})",
+                        http_status=401,
+                    )
+
+                if resp.status == 403 and authenticated:
+                    self._clear_tokens()
+                    raise TwinklyAuthError(
+                        f"HTTP 403 Forbidden on {method} {endpoint} ({self.host})",
+                        http_status=403,
                     )
 
                 if resp.status >= 400:
                     text = await resp.text()
                     raise TwinklyError(
-                        f"HTTP {resp.status} on {method} {endpoint} ({self.host}): {text}"
+                        f"HTTP {resp.status} on {method} {endpoint} ({self.host}): {text}",
+                        http_status=resp.status,
                     )
 
                 try:
@@ -212,18 +287,23 @@ class TwinklyClient:
 
                 if isinstance(result, dict):
                     code = result.get("code", 1000)
-                    if code == 1101 and authenticated and retry_auth:
-                        # Invalid token error code in XLED body
-                        self._auth_token = None
-                        await self.authenticate()
-                        return await self._request(
-                            method,
-                            endpoint,
-                            json_data=json_data,
-                            raw_data=raw_data,
-                            content_type=content_type,
-                            authenticated=authenticated,
-                            retry_auth=False,
+                    if code == 1101 and authenticated:
+                        if retry_auth:
+                            # Invalid token error code in XLED body (pre-execution rejection)
+                            await self.authenticate(_failed_token=used_token)
+                            return await self._request(
+                                method,
+                                endpoint,
+                                json_data=json_data,
+                                raw_data=raw_data,
+                                content_type=content_type,
+                                authenticated=authenticated,
+                                retry_auth=False,
+                            )
+                        self._clear_tokens()
+                        raise TwinklyAuthError(
+                            f"XLED 1101 Invalid Token on {method} {endpoint} ({self.host})",
+                            xled_code=1101,
                         )
                     return result
                 return {"code": 1000, "data": result}
@@ -271,11 +351,17 @@ class TwinklyClient:
         try:
             data = await self._request("GET", "led/mode")
             return str(data.get("mode", "off")).lower()
-        except TwinklyError:
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
             # Twinkly Music dongle (TMD01USB) does not have /xled/v1/led/mode
-            if self._cached_gestalt and self._cached_gestalt.is_music_dongle:
+            if (
+                self._cached_gestalt
+                and self._cached_gestalt.is_music_dongle
+                and err.is_unsupported
+            ):
                 return "music"
-            return "off"
+            raise
 
     async def set_mode(self, mode: str, effect_id: int | None = None) -> None:
         """Set device operating mode."""
@@ -297,11 +383,13 @@ class TwinklyClient:
                 return DeviceBrightness(enabled=True, value=100)
             self._probed_features["supports_brightness"] = True
             return DeviceBrightness.from_dict(data)
-        except TwinklyConnectionError:
-            return DeviceBrightness(enabled=True, value=100)
-        except TwinklyError:
-            self._probed_features["supports_brightness"] = False
-            return DeviceBrightness(enabled=True, value=100)
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if err.is_unsupported:
+                self._probed_features["supports_brightness"] = False
+                return DeviceBrightness(enabled=True, value=100)
+            raise
 
     async def set_brightness(self, value: int, enabled: bool = True) -> None:
         """Set master brightness (0-100)."""
@@ -325,11 +413,13 @@ class TwinklyClient:
                 return DeviceColor()
             self._probed_features["supports_color_mode"] = True
             return DeviceColor.from_dict(data)
-        except TwinklyConnectionError:
-            return DeviceColor()
-        except TwinklyError:
-            self._probed_features["supports_color_mode"] = False
-            return DeviceColor()
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if err.is_unsupported:
+                self._probed_features["supports_color_mode"] = False
+                return DeviceColor()
+            raise
 
     async def set_color(
         self,
@@ -356,7 +446,7 @@ class TwinklyClient:
     # -------------------------------------------------------------------------
 
     async def get_sync(self) -> SyncInfo:
-        """Fetch group sync configuration from /xled/v1/sync (with software fallback for hwVersion 100)."""
+        """Fetch group sync configuration from /xled/v1/sync (with software fallback ONLY when unsupported)."""
         try:
             data = await self._request("GET", "sync")
             if data.get("code", 1000) != 1000:
@@ -364,12 +454,12 @@ class TwinklyClient:
             self._probed_features["supports_sync_group"] = True
             self._software_sync = SyncInfo.from_dict(data)
             return self._software_sync
-        except TwinklyConnectionError:
-            return self._software_sync
-        except TwinklyError:
-            # Some Gen II revisions (e.g. TWS250SPP hwVersion 100 on FW 2.11.0) omit HTTP /xled/v1/sync;
-            # keep supports_sync_group enabled and return software sync state.
-            return self._software_sync
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if err.is_unsupported:
+                return self._software_sync
+            raise
 
     async def set_sync(
         self,
@@ -382,9 +472,11 @@ class TwinklyClient:
         """Configure device group synchronization role (none, master, slave)."""
         mode_clean = mode.lower()
         effective_group_uid = (
-            (group_uid or uuid.uuid4().hex) if mode_clean == "master" else (group_uid if mode_clean == "slave" else "")
+            (group_uid or uuid.uuid4().hex)
+            if mode_clean == "master"
+            else (group_uid if mode_clean == "slave" else "")
         )
-        self._software_sync = SyncInfo(
+        new_sync = SyncInfo(
             mode=mode_clean,
             group_uid=effective_group_uid,
             master_uid=master_uid if mode_clean == "slave" else "",
@@ -404,9 +496,15 @@ class TwinklyClient:
 
         try:
             await self._request("POST", "sync", json_data={"sync": sync_payload})
-        except TwinklyError:
-            # Hardware without HTTP /xled/v1/sync still participates via TwinklyProCoordinator software routing
-            pass
+            self._software_sync = new_sync
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if err.is_unsupported:
+                # Hardware without HTTP /xled/v1/sync participates via coordinator software routing
+                self._software_sync = new_sync
+                return
+            raise
 
     # -------------------------------------------------------------------------
     # Spatial Layout (2D / 3D coordinates)
@@ -462,15 +560,19 @@ class TwinklyClient:
                 self._probed_features["supports_multi_movies"] = False
                 return MoviesState()
             self._probed_features["supports_multi_movies"] = True
-        except TwinklyConnectionError:
-            return MoviesState()
-        except TwinklyError:
-            self._probed_features["supports_multi_movies"] = False
-            return MoviesState()
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if err.is_unsupported:
+                self._probed_features["supports_multi_movies"] = False
+                return MoviesState()
+            raise
 
         current_data: dict[str, Any] | None = None
         try:
             current_data = await self._request("GET", "movies/current")
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
         except TwinklyError:
             pass
 
@@ -503,34 +605,53 @@ class TwinklyClient:
             )
         movie_uid = unique_id or str(uuid.uuid4())
 
-        # Step 1: Register movie metadata
-        meta_payload = {
-            "name": name[:32],
-            "unique_id": movie_uid,
-            "descriptor_type": descriptor_type,
-            "leds_per_frame": int(leds_per_frame),
-            "frames_number": int(frames_number),
-            "fps": int(fps),
-        }
-        try:
-            meta_resp = await self._request(
-                "POST", "movies/new", json_data=meta_payload
-            )
-            new_movie_id = int(meta_resp.get("id", 0))
-            # Step 2: Upload raw binary buffer
-            await self._request(
-                "POST",
-                "movies/full",
-                raw_data=raw_frames,
-                content_type="application/octet-stream",
-            )
-        except TwinklyError:
-            # Fallback for older Generation I firmware
+        # Ensure a fresh/valid token upfront so binary POST chunks never need mid-sequence auth retry
+        if not self._auth_token:
+            await self.authenticate()
+
+        is_gen1 = gestalt.fw_family.upper().strip() in ("A", "B", "C", "D")
+        use_gen1_fallback = is_gen1
+        new_movie_id = 0
+
+        if not is_gen1:
+            meta_payload = {
+                "name": name[:32],
+                "unique_id": movie_uid,
+                "descriptor_type": descriptor_type,
+                "leds_per_frame": int(leds_per_frame),
+                "frames_number": int(frames_number),
+                "fps": int(fps),
+            }
+            try:
+                meta_resp = await self._request(
+                    "POST", "movies/new", json_data=meta_payload
+                )
+                new_movie_id = int(meta_resp.get("id", 0))
+            except (TwinklyConnectionError, TwinklyAuthError):
+                raise
+            except TwinklyError as err:
+                if err.is_unsupported:
+                    use_gen1_fallback = True
+                else:
+                    raise
+
+            if not use_gen1_fallback:
+                # Step 2: Upload raw binary buffer without blindly retrying a half-written stream
+                await self._request(
+                    "POST",
+                    "movies/full",
+                    raw_data=raw_frames,
+                    content_type="application/octet-stream",
+                    retry_auth=False,
+                )
+
+        if use_gen1_fallback:
             await self._request(
                 "POST",
                 "led/movie/full",
                 raw_data=raw_frames,
                 content_type="application/octet-stream",
+                retry_auth=False,
             )
             await self._request(
                 "POST",
@@ -543,6 +664,8 @@ class TwinklyClient:
             )
             new_movie_id = 0
 
+        self._last_catalog_refresh = 0.0
+
         if activate:
             try:
                 await self.set_current_movie(new_movie_id, switch_mode=True)
@@ -554,7 +677,8 @@ class TwinklyClient:
     async def delete_all_movies(self) -> None:
         """Delete all movies from controller flash memory (frees up space)."""
         await self.turn_off()
-        await self._request("DELETE", "movies")
+        await self._request("DELETE", "movies", retry_auth=False)
+        self._last_catalog_refresh = 0.0
 
     # -------------------------------------------------------------------------
     # Playlist management
@@ -570,15 +694,19 @@ class TwinklyClient:
                 self._probed_features["supports_playlists"] = False
                 return PlaylistState()
             self._probed_features["supports_playlists"] = True
-        except TwinklyConnectionError:
-            return PlaylistState()
-        except TwinklyError:
-            self._probed_features["supports_playlists"] = False
-            return PlaylistState()
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if err.is_unsupported:
+                self._probed_features["supports_playlists"] = False
+                return PlaylistState()
+            raise
 
         current_data: dict[str, Any] | None = None
         try:
             current_data = await self._request("GET", "playlist/current")
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
         except TwinklyError:
             pass
 
@@ -597,7 +725,7 @@ class TwinklyClient:
         clean_entries = [
             {
                 "unique_id": str(item["unique_id"]),
-                "duration": max(1, int(item.get("duration", 30))),
+                "duration": max(1, min(3600, int(item.get("duration", 30)))),
             }
             for item in entries
             if item.get("unique_id")
@@ -605,12 +733,14 @@ class TwinklyClient:
         await self._request(
             "POST", "playlist", json_data={"entries": clean_entries}
         )
+        self._last_catalog_refresh = 0.0
         if activate and clean_entries:
             await self.set_mode("playlist")
 
     async def delete_playlist(self) -> None:
         """Clear the playlist on the controller."""
-        await self._request("DELETE", "playlist")
+        await self._request("DELETE", "playlist", retry_auth=False)
+        self._last_catalog_refresh = 0.0
 
     async def set_current_playlist_item(self, item_id: int) -> None:
         """Jump to a specific playlist entry by index/ID."""
@@ -623,7 +753,7 @@ class TwinklyClient:
     # Twinkly Music & reactive sound control
     # -------------------------------------------------------------------------
 
-    async def get_music_state(self) -> MusicState:
+    async def get_music_state(self, require_online: bool = False) -> MusicState:
         """Fetch Twinkly Music settings and available drivers."""
         enabled_data: dict[str, Any] | None = None
         drivers_data: dict[str, Any] | None = None
@@ -631,8 +761,13 @@ class TwinklyClient:
 
         try:
             enabled_data = await self._request("GET", "music/enabled")
-        except TwinklyError:
-            pass
+        except (TwinklyConnectionError, TwinklyAuthError):
+            if require_online:
+                raise
+            raise
+        except TwinklyError as err:
+            if not err.is_unsupported and require_online:
+                raise
 
         try:
             drivers_data = await self._request("GET", "music/drivers")
@@ -640,13 +775,18 @@ class TwinklyClient:
                 self._probed_features["supports_music_reactive"] = True
             else:
                 self._probed_features["supports_music_reactive"] = False
-        except TwinklyConnectionError:
-            pass
-        except TwinklyError:
-            self._probed_features["supports_music_reactive"] = False
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if err.is_unsupported:
+                self._probed_features["supports_music_reactive"] = False
+            elif require_online:
+                raise
 
         try:
             current_driver_data = await self._request("GET", "music/drivers/current")
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
         except TwinklyError:
             pass
 
@@ -664,8 +804,11 @@ class TwinklyClient:
                 "music/enabled",
                 json_data={"enabled": 1 if enabled else 0},
             )
-        except TwinklyError:
-            pass
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if not err.is_unsupported:
+                raise
         if enabled:
             await self.set_mode("music")
 
@@ -686,19 +829,36 @@ class TwinklyClient:
         if activate_music_mode:
             await self.set_music_enabled(True)
 
+    async def set_music_sensitivity(self, sensitivity: int) -> None:
+        """Set microphone sensitivity (0..100%) on Twinkly Music dongle."""
+        clamped = max(0, min(100, int(sensitivity)))
+        try:
+            await self._request(
+                "POST",
+                "music/sensitivity",
+                json_data={"sensitivity": clamped},
+            )
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if not err.is_unsupported:
+                raise
+
     # -------------------------------------------------------------------------
     # Full device snapshot for DataUpdateCoordinator
     # -------------------------------------------------------------------------
 
     async def fetch_full_snapshot(
-        self, include_layout: bool = False
+        self,
+        include_layout: bool = False,
+        force_catalog_refresh: bool = False,
     ) -> TwinklyDeviceSnapshot:
         """Gather a complete snapshot of the device state and compute DeviceCapabilities."""
         gestalt = await self.get_gestalt()
         fw_version = await self.get_firmware_version()
 
         if gestalt.is_music_dongle:
-            music = await self.get_music_state()
+            music = await self.get_music_state(require_online=True)
             caps = DeviceCapabilities.from_gestalt(gestalt)
             return TwinklyDeviceSnapshot(
                 host=self.host,
@@ -710,30 +870,51 @@ class TwinklyClient:
                 online=True,
             )
 
+        now = time.monotonic()
+        refresh_catalogs = (
+            force_catalog_refresh
+            or self._last_catalog_refresh == 0.0
+            or (now - self._last_catalog_refresh) >= self._catalog_refresh_interval
+        )
+
+        # Always poll live operational state (raises TwinklyConnectionError/AuthError if unreachable)
         mode_task = self.get_mode()
         brightness_task = self.get_brightness()
         color_task = self.get_color()
         sync_task = self.get_sync()
-        movies_task = self.get_movies_state()
-        music_task = self.get_music_state()
 
-        (
-            mode,
-            brightness,
-            color,
-            sync,
-            movies,
-            music,
-        ) = await asyncio.gather(
-            mode_task,
-            brightness_task,
-            color_task,
-            sync_task,
-            movies_task,
-            music_task,
-        )
+        if refresh_catalogs:
+            (
+                mode,
+                brightness,
+                color,
+                sync,
+                movies,
+                music,
+            ) = await asyncio.gather(
+                mode_task,
+                brightness_task,
+                color_task,
+                sync_task,
+                self.get_movies_state(),
+                self.get_music_state(),
+            )
+            playlist = await self.get_playlist_state(movies=movies.movies)
+            self._cached_movies = movies
+            self._cached_music = music
+            self._cached_playlist = playlist
+            self._last_catalog_refresh = now
+        else:
+            mode, brightness, color, sync = await asyncio.gather(
+                mode_task,
+                brightness_task,
+                color_task,
+                sync_task,
+            )
+            movies = self._cached_movies
+            music = self._cached_music
+            playlist = self._cached_playlist
 
-        playlist = await self.get_playlist_state(movies=movies.movies)
         layout = await self.get_layout(force_refresh=include_layout)
         caps = DeviceCapabilities.from_gestalt(gestalt, probed=self._probed_features)
 
