@@ -1177,7 +1177,7 @@ def test_movie_cache_persistence_all_modes_and_lru(tmp_path: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_cloud_effects_catalog_sync_and_packs() -> None:
-    """Verify TwinklyCloudClient.fetch_cloud_effects_catalog() deep probe, dynamic routes & diagnostics."""
+    """Verify TwinklyCloudClient.fetch_cloud_effects_catalog() hits real /v4 and /v2 effects/source endpoints."""
     from custom_components.twinkly_pro.twinkly_client import (
         ALL_GALLERY_TAGS,
         CURATED_EFFECT_PACKS,
@@ -1197,46 +1197,91 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
     async def handle_objects(request: web.Request) -> web.Response:
         return web.json_response([{"id": "obj7", "name": "Living Room"}])
 
-    async def handle_object_effects(request: web.Request) -> web.Response:
+    async def handle_v4_source(request: web.Request) -> web.Response:
+        assert request.query.get("custom") == "all"
         return web.json_response(
             {
                 "effects": [
                     {
-                        "id": "dyn99",
-                        "name": "Custom Ukraine Loop",
+                        "uuid": "u-custom-1",
+                        "name": "Ukraine - 1",
+                        "type": "MEDIA",
+                        "category": "custom",
+                        "section": "custom",
                         "tags": ["Celebration"],
-                        "video_url": "https://cdn.example.com/ukraine.mp4",
-                    }
+                        "ledProfiles": ["RGB", "RGBW"],
+                        "layoutTypes": ["2d"],
+                        "previews": {
+                            "default": "https://cdn.example.com/ukraine1.gif",
+                        },
+                        "fps": 20,
+                    },
+                    {
+                        "uuid": "u-store-1",
+                        "name": "Winter Blizzard",
+                        "type": "JS",
+                        "category": "store",
+                        "section": "downloaded",
+                        "tags": ["Christmas"],
+                        "previews": {
+                            "2d": {
+                                "RGB": {
+                                    "animated": "https://cdn.example.com/blizzard.mp4",
+                                    "static": "https://cdn.example.com/blizzard.png",
+                                }
+                            }
+                        },
+                    },
                 ]
             }
         )
 
-    async def handle_effects(request: web.Request) -> web.Response:
+    async def handle_v2_source(request: web.Request) -> web.Response:
         return web.json_response(
             {
                 "effects": [
                     {
-                        "id": "abc123",
-                        "name": "Winter Blizzard",
-                        "tags": ["Christmas", "Ambience"],
-                        "preview_url": "https://cdn.example.com/blizzard.gif",
-                        "created_at": "2025-12-01T10:00:00Z",
-                    }
+                        "uuid": "u-store-1",
+                        "name": "Winter Blizzard (v2 dup)",
+                        "type": "JS",
+                        "category": "store",
+                        "tags": ["Ambience"],
+                    },
+                    {
+                        "uuid": "u-store-2",
+                        "name": "Frozen Auroras",
+                        "type": "MEDIA",
+                        "category": "store",
+                        "tags": ["Frozen"],
+                        "imageUrl": "https://cdn.example.com/aurora.webp",
+                    },
                 ]
             }
         )
 
     async def handle_packs(request: web.Request) -> web.Response:
         return web.json_response(
-            {"packs": [{"id": "p1", "name": "Holiday Bundle", "effect_ids": ["abc123"]}]}
+            {
+                "packs": [
+                    {
+                        "id": "p1",
+                        "name": "Holiday Bundle",
+                        "effects": [{"uuid": "u-store-1"}, "u-store-2"],
+                    }
+                ]
+            }
         )
+
+    async def handle_tags(request: web.Request) -> web.Response:
+        return web.json_response({"tags": [{"name": "Christmas"}, "Pixelart", "2026"]})
 
     app = web.Application()
     app.router.add_get("/v2/users/me", handle_users_me)
     app.router.add_get("/v2/objects", handle_objects)
-    app.router.add_get("/v2/objects/obj7/effects", handle_object_effects)
-    app.router.add_get("/v2/effects", handle_effects)
-    app.router.add_get("/v2/effects/packs", handle_packs)
+    app.router.add_get("/v4/effects/source", handle_v4_source)
+    app.router.add_get("/v2/effects/source", handle_v2_source)
+    app.router.add_get("/v2/effects/source/packs", handle_packs)
+    app.router.add_get("/v2/effects/source/tags", handle_tags)
 
     runner = web.AppRunner(app)
     await runner.setup()
@@ -1253,19 +1298,267 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
         cloud.set_token(secret_tok)
         res = await cloud.fetch_cloud_effects_catalog(verbose_log=True)
         assert res["authenticated"] is True
-        ids = {e["id"] for e in res["cloud_effects"]}
-        assert "cloud_abc123" in ids
-        assert "cloud_dyn99" in ids
-        dyn = next(e for e in res["cloud_effects"] if e["id"] == "cloud_dyn99")
-        assert dyn["video_url"] == "https://cdn.example.com/ukraine.mp4"
-        assert dyn["preset"] == "horizontal_flag"
+        by_id = {e["id"]: e for e in res["cloud_effects"]}
+        assert set(by_id.keys()) == {"cloud_u-custom-1", "cloud_u-store-1", "cloud_u-store-2"}
+
+        custom_eff = by_id["cloud_u-custom-1"]
+        assert custom_eff["is_user_custom"] is True
+        assert custom_eff["preview_url"] == "https://cdn.example.com/ukraine1.gif"
+        assert custom_eff["preset"] == "horizontal_flag"
+        assert "Custom" in custom_eff["tags"]
+
+        # Deduplication prefers /v4 record and merges /v2 tags
+        store1 = by_id["cloud_u-store-1"]
+        assert store1["name"] == "Winter Blizzard"
+        assert store1["video_url"] == "https://cdn.example.com/blizzard.mp4"
+        assert store1["preview_url"] == "https://cdn.example.com/blizzard.png"
+        assert "Christmas" in store1["tags"] and "Ambience" in store1["tags"]
+        assert store1["cloud_section"] == "downloaded"
+
+        store2 = by_id["cloud_u-store-2"]
+        assert store2["preview_url"] == "https://cdn.example.com/aurora.webp"
+
         assert len(res["cloud_packs"]) == 1
-        assert "/v2/objects/obj7/effects" in res["diagnostics"]["ok_endpoints"]
+        assert res["cloud_packs"][0]["effect_ids"] == ["cloud_u-store-1", "cloud_u-store-2"]
+        tag_ids = {t["id"] for t in res["cloud_tags"]}
+        assert "2026" in tag_ids and "Pixelart" in tag_ids
+        assert "/v4/effects/source?custom=all&fields=meta" in res["diagnostics"]["ok_endpoints"]
         assert secret_tok not in str(res["diagnostics"])
         await cloud.close()
     finally:
         cloud_mod.TWINKLY_CLOUD_BASE = old_base
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_cloud_compile_effect_inline_and_polling() -> None:
+    """Verify compile_cloud_effect() sends gzip+base64 coords, maps fitMode, polls builds, and strips 46B header."""
+    import base64
+    import gzip
+    import json
+
+    captured_payloads: list[dict[str, Any]] = []
+    poll_calls = 0
+
+    raw_expected_immediate = bytes([10, 20, 30, 40, 50, 60] * 2)  # 2 frames * 2 RGB LEDs * 3 B = 12 B
+    header_46 = b"\xAA" * 46
+    raw_expected_polled = bytes([1, 2, 3, 4, 5, 6] * 3)  # 3 frames * 2 LEDs * 3 B = 18 B
+
+    async def handle_build_inline(request: web.Request) -> web.Response:
+        body = await request.json()
+        captured_payloads.append(body)
+        if body["sourceUUID"] == "src-immediate":
+            return web.json_response(
+                {
+                    "buildId": "b-imm",
+                    "compiledEffect": {
+                        "id": "comp-imm",
+                        "frameSize": 6,
+                        "framesCount": 2,
+                        "fps": 20,
+                    },
+                }
+            )
+        return web.json_response({"buildId": "b-poll", "compiledEffect": None})
+
+    async def handle_build_poll(request: web.Request) -> web.Response:
+        nonlocal poll_calls
+        poll_calls += 1
+        return web.json_response(
+            {
+                "status": "SUCCEEDED",
+                "compiledEffect": {
+                    "id": "comp-poll",
+                    "frameSize": 6,
+                    "framesCount": 3,
+                    "fps": 15,
+                },
+            }
+        )
+
+    async def handle_bin_v3(request: web.Request) -> web.Response:
+        cid = request.match_info["cid"]
+        if cid == "comp-imm":
+            return web.Response(body=header_46 + raw_expected_immediate, content_type="application/octet-stream")
+        return web.Response(status=404)
+
+    async def handle_bin_v2(request: web.Request) -> web.Response:
+        cid = request.match_info["cid"]
+        if cid == "comp-poll":
+            return web.Response(body=header_46 + raw_expected_polled, content_type="application/octet-stream")
+        return web.Response(status=404)
+
+    app = web.Application()
+    app.router.add_post("/v3/effects/build/inline", handle_build_inline)
+    app.router.add_get("/v3/effects/build/{bid}", handle_build_poll)
+    app.router.add_get("/v3/effects/compiled/inline/{cid}/binary", handle_bin_v3)
+    app.router.add_get("/v2/effects/compiled/{cid}/binary", handle_bin_v2)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    import custom_components.twinkly_pro.twinkly_client.cloud as cloud_mod
+    old_base = cloud_mod.TWINKLY_CLOUD_BASE
+    cloud_mod.TWINKLY_CLOUD_BASE = f"http://127.0.0.1:{port}/v2"
+    try:
+        cloud = TwinklyCloudClient()
+        cloud.set_token("tok-123")
+        coords = [LedCoordinate(x=0.0, y=0.0, z=0.0), LedCoordinate(x=1.0, y=1.0, z=0.0)]
+
+        # 1. Immediate compiledEffect + cover->CROP
+        raw1, fc1, fps1, cid1 = await cloud.compile_cloud_effect(
+            source_uuid="src-immediate",
+            coordinates=coords,
+            led_profile="RGB",
+            fps=20,
+            fit_mode="cover",
+            cloud_type="MEDIA",
+        )
+        assert raw1 == raw_expected_immediate
+        assert fc1 == 2 and fps1 == 20 and cid1 == "comp-imm"
+        assert captured_payloads[0]["params"]["mode"] == "CROP"
+        decoded_coords = json.loads(
+            gzip.decompress(base64.b64decode(captured_payloads[0]["layout"]["coords"])).decode("utf-8")
+        )
+        assert len(decoded_coords) == 2 and decoded_coords[1]["x"] == 1.0
+
+        # 2. Async polling + contain->FIT + fallback to /v2 binary endpoint
+        raw2, fc2, fps2, cid2 = await cloud.compile_cloud_effect(
+            source_uuid="src-poll",
+            coordinates=coords,
+            led_profile="RGB",
+            fps=15,
+            fit_mode="contain",
+            cloud_type="MEDIA",
+        )
+        assert poll_calls == 1
+        assert raw2 == raw_expected_polled
+        assert fc2 == 3 and fps2 == 15 and cid2 == "comp-poll"
+        assert captured_payloads[1]["params"]["mode"] == "FIT"
+
+        # 3. stretch->STRETCH
+        await cloud.compile_cloud_effect(
+            source_uuid="src-immediate",
+            coordinates=coords,
+            led_profile="RGB",
+            fps=20,
+            fit_mode="stretch",
+            cloud_type="MEDIA",
+        )
+        assert captured_payloads[2]["params"]["mode"] == "STRETCH"
+        await cloud.close()
+    finally:
+        cloud_mod.TWINKLY_CLOUD_BASE = old_base
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_cloud_download_preview_auth_rules() -> None:
+    """Verify download_preview omits Authorization on presigned URLs and only retries on *.twinkly.com."""
+    seen_headers: list[tuple[str, bool]] = []
+
+    async def handle_s3(request: web.Request) -> web.Response:
+        has_auth = "Authorization" in request.headers
+        seen_headers.append(("s3", has_auth))
+        if has_auth:
+            return web.Response(status=400, text="InvalidArgument: Authorization not supported")
+        return web.Response(body=b"GIF89a-fake", content_type="image/gif")
+
+    async def handle_twinkly_auth(request: web.Request) -> web.Response:
+        has_auth = "Authorization" in request.headers
+        seen_headers.append(("twinkly", has_auth))
+        if not has_auth:
+            return web.Response(status=401)
+        return web.Response(body=b"\x89PNG-fake", content_type="image/png")
+
+    app = web.Application()
+    app.router.add_get("/presigned.gif", handle_s3)
+    app.router.add_get("/protected.png", handle_twinkly_auth)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    import custom_components.twinkly_pro.twinkly_client.cloud as cloud_mod
+    old_is_twinkly = cloud_mod._is_twinkly_host
+    try:
+        cloud = TwinklyCloudClient()
+        cloud.set_token("tok-secret")
+
+        # Presigned S3 URL: must NOT include Authorization
+        res_s3 = await cloud.download_preview(f"http://127.0.0.1:{port}/presigned.gif")
+        assert res_s3 == (b"GIF89a-fake", ".gif")
+        assert seen_headers[0] == ("s3", False)
+
+        # Protected Twinkly host: first attempt without auth -> 401, retry WITH auth -> 200
+        cloud_mod._is_twinkly_host = lambda url: "protected.png" in url
+        res_tw = await cloud.download_preview(f"http://127.0.0.1:{port}/protected.png")
+        assert res_tw == (b"\x89PNG-fake", ".png")
+        assert seen_headers[1] == ("twinkly", False)
+        assert seen_headers[2] == ("twinkly", True)
+
+        # Non-Twinkly host returning 401: must NOT retry with Bearer token
+        seen_headers.clear()
+        cloud_mod._is_twinkly_host = lambda url: False
+        res_ext = await cloud.download_preview(f"http://127.0.0.1:{port}/protected.png")
+        assert res_ext is None
+        assert seen_headers == [("twinkly", False)]
+
+        await cloud.close()
+    finally:
+        cloud_mod._is_twinkly_host = old_is_twinkly
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_rt_streamer_raw_frames_stream() -> None:
+    """Verify TwinklyRealtimeStreamer.start_raw_frames_stream slices and streams compiled frames."""
+    from unittest.mock import AsyncMock, MagicMock
+    from custom_components.twinkly_pro.twinkly_client.models import GestaltInfo
+    from custom_components.twinkly_pro.twinkly_client.rt_udp import (
+        RT_STATE_RUNNING,
+        RT_STATE_STOPPED,
+        TwinklyRealtimeStreamer,
+    )
+
+    mock_client = MagicMock()
+    mock_client.host = "127.0.0.1"
+    mock_client.raw_token = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+    mock_client.get_mode = AsyncMock(return_value="movie")
+    mock_client.set_mode = AsyncMock()
+    mock_client.get_gestalt = AsyncMock(
+        return_value=GestaltInfo(number_of_led=2, led_profile="RGB", bytes_per_led=3)
+    )
+
+    sent_frames: list[bytes] = []
+    streamer = TwinklyRealtimeStreamer(mock_client)
+
+    async def fake_send(frame_bytes: bytes, rt_version: int = 3, bytes_per_led: int = 3) -> bool:
+        sent_frames.append(frame_bytes)
+        return True
+
+    streamer.send_frame = fake_send  # type: ignore[method-assign]
+
+    f0 = b"\xff\x00\x00\x00\xff\x00"
+    f1 = b"\x00\x00\xff\xff\xff\x00"
+    await streamer.start_raw_frames_stream(f0 + f1, frames_count=2, fps=30, label="CloudFX")
+    assert streamer.state == RT_STATE_RUNNING
+    assert streamer.is_streaming is True
+    assert streamer.active_preset == "CloudFX"
+
+    await asyncio.sleep(0.12)
+    await streamer.stop()
+    assert streamer.state == RT_STATE_STOPPED
+    assert streamer.is_streaming is False
+    assert len(sent_frames) >= 2
+    assert sent_frames[0] == f0
+    assert sent_frames[1] == f1
+
 
 
 

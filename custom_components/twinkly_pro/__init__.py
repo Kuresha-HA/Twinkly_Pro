@@ -7,6 +7,7 @@ import base64
 from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING, Any
 import uuid
 
@@ -113,6 +114,7 @@ def _default_domain_data() -> dict[str, Any]:
             "cloud_effects": [],
             "cloud_packs": [],
             "cloud_scenes": [],
+            "cloud_tags": [],
             "last_cloud_sync": "",
             "cloud_diagnostics": {},
         },
@@ -204,6 +206,194 @@ def _build_merged_packs(domain_data: dict[str, Any]) -> list[dict[str, Any]]:
     return merged
 
 
+def _build_merged_tags(domain_data: dict[str, Any]) -> list[dict[str, str]]:
+    """Merge built-in gallery tags with any additional tags discovered from Twinkly Cloud."""
+    studio = domain_data.get("studio_data", {})
+    merged: list[dict[str, str]] = []
+    seen_l: set[str] = set()
+
+    def _add(tag_id: str, label: str = "", icon: str = "🏷") -> None:
+        clean = str(tag_id or "").strip()
+        if not clean or clean.lower() in seen_l:
+            return
+        seen_l.add(clean.lower())
+        merged.append(
+            {
+                "id": clean,
+                "label": str(label or clean),
+                "icon": str(icon or ("✨" if clean.lower() == "custom" else "🏷")),
+            }
+        )
+
+    for tag in ALL_GALLERY_TAGS:
+        _add(tag.get("id", ""), tag.get("label", ""), tag.get("icon", "🏷"))
+    for tag in studio.get("cloud_tags") or []:
+        if isinstance(tag, dict):
+            _add(tag.get("id", ""), tag.get("label", ""), tag.get("icon", "🏷"))
+        elif isinstance(tag, str):
+            _add(tag)
+    for eff in studio.get("cloud_effects") or []:
+        if isinstance(eff, dict):
+            for tn in eff.get("tags") or []:
+                if isinstance(tn, str):
+                    _add(tn)
+    return merged
+
+
+async def _async_cache_cloud_previews(
+    hass: HomeAssistant,
+    cloud: TwinklyCloudClient,
+    cloud_effects: list[dict[str, Any]],
+) -> int:
+    """Download and cache real Twinkly Cloud animated previews locally (up to 600)."""
+    preview_dir = Path(hass.config.path(".storage", "twinkly_pro_media", "cloud_previews"))
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    sem = asyncio.Semaphore(12)
+    cached_count = 0
+    allowed_exts = (".gif", ".webp", ".png", ".jpg", ".jpeg", ".mp4", ".webm")
+
+    def _find_existing(safe_id: str) -> str | None:
+        for ext in allowed_exts:
+            p = preview_dir / f"{safe_id}{ext}"
+            try:
+                if p.is_file() and p.stat().st_size > 0:
+                    return ext
+            except OSError:
+                continue
+        return None
+
+    async def _process_one(eff: dict[str, Any]) -> None:
+        nonlocal cached_count
+        if not isinstance(eff, dict):
+            return
+        safe_id = re.sub(
+            r"[^a-zA-Z0-9_-]", "", str(eff.get("cloud_uuid") or eff.get("id") or "")
+        )[:64]
+        if not safe_id:
+            return
+        remote_url = str(
+            eff.get("remote_preview_url")
+            or eff.get("video_url")
+            or eff.get("preview_url")
+            or ""
+        ).strip()
+        if remote_url.startswith("/twinkly_pro_media/"):
+            remote_url = ""
+
+        async with sem:
+            existing_ext = await hass.async_add_executor_job(_find_existing, safe_id)
+            if existing_ext:
+                local_url = f"{_MEDIA_STATIC_PATH}/cloud_previews/{safe_id}{existing_ext}"
+                if existing_ext in (".mp4", ".webm"):
+                    eff["video_url"] = local_url
+                else:
+                    eff["preview_url"] = local_url
+                cached_count += 1
+                return
+
+            if not remote_url:
+                return
+            downloaded = await cloud.download_preview(remote_url)
+            if not downloaded:
+                return
+            data, ext = downloaded
+            out_path = preview_dir / f"{safe_id}{ext}"
+            try:
+                await hass.async_add_executor_job(out_path.write_bytes, data)
+            except OSError as err:
+                _LOGGER.debug("Failed writing preview cache %s: %s", out_path, err)
+                return
+            local_url = f"{_MEDIA_STATIC_PATH}/cloud_previews/{safe_id}{ext}"
+            if ext in (".mp4", ".webm"):
+                eff["video_url"] = local_url
+            else:
+                eff["preview_url"] = local_url
+            cached_count += 1
+
+    await asyncio.gather(*(_process_one(eff) for eff in cloud_effects[:600]))
+    return cached_count
+
+
+async def _async_get_or_compile_cloud_movie(
+    hass: HomeAssistant,
+    domain_data: dict[str, Any],
+    target_coord: TwinklyProCoordinator,
+    cloud_effect: dict[str, Any],
+    fit_mode: str,
+) -> tuple[bytes, int, int, str]:
+    """Fetch compiled Twinkly Cloud binary from disk cache or compile via /v3/effects/build/inline."""
+    movie_cache: TwinklyMovieCache | None = domain_data.get("movie_cache")
+    eff_id = str(cloud_effect.get("id") or "")
+    source_uuid = str(cloud_effect.get("cloud_uuid") or "").strip()
+    if not source_uuid:
+        raise ValueError("Cloud effect is missing cloud_uuid")
+
+    clean_fit = normalize_fit_mode(fit_mode, "cover")
+    gestalt = await target_coord.client.get_gestalt()
+    layout = await target_coord.client.get_layout()
+    if not layout.coordinates:
+        raise ValueError("Device has no LED layout coordinates for cloud compilation")
+
+    mac = (gestalt.mac or target_coord.coord_id).lower()
+    layout_hash = compute_layout_hash(layout.coordinates)
+    profile = (gestalt.led_profile or "RGB").upper()
+    bpl = 4 if profile == "RGBW" else (gestalt.bytes_per_led or 3)
+    req_fps = max(MIN_FPS, min(MAX_FPS, int(cloud_effect.get("fps") or 20)))
+    cloud_type = str(cloud_effect.get("cloud_type") or "MEDIA").upper()
+
+    cache_key = ""
+    if movie_cache is not None:
+        cache_key = TwinklyMovieCache.make_key(
+            mac=mac,
+            layout_hash=layout_hash,
+            effect_id=eff_id,
+            fit_mode=clean_fit,
+            params_hash="cloud_v3",
+            fps=req_fps,
+            duration=float(cloud_effect.get("duration") or 6.0),
+            bytes_per_led=bpl,
+            color_profile=profile,
+        )
+        cached = await hass.async_add_executor_job(movie_cache.get, cache_key)
+        if cached is not None:
+            return cached.raw_bytes, cached.frames_number, cached.fps, cached.unique_id
+
+    token = str(domain_data.get("cloud_auth", {}).get("token") or "")
+    if not token:
+        raise ValueError("Токен Twinkly Cloud не настроен. Войдите через ☁️ Облако.")
+
+    cloud = TwinklyCloudClient(session=async_get_clientsession(hass))
+    cloud.set_token(token)
+    raw_bytes, frames_count, out_fps, compiled_id = await cloud.compile_cloud_effect(
+        source_uuid=source_uuid,
+        coordinates=layout.coordinates,
+        led_profile=profile,
+        fps=req_fps,
+        fit_mode=clean_fit,
+        layout_source=layout.source or "2d",
+        cloud_type=cloud_type,
+    )
+    uid = compiled_id or str(uuid.uuid4())
+    if movie_cache is not None and cache_key:
+        await hass.async_add_executor_job(
+            movie_cache.put,
+            cache_key,
+            raw_bytes,
+            frames_count,
+            out_fps,
+            uid,
+            {
+                "mac": mac,
+                "layout_hash": layout_hash,
+                "effect_id": eff_id,
+                "preset": str(cloud_effect.get("preset") or "rainbow_wave"),
+                "fit_mode": clean_fit,
+                "params_hash": "cloud_v3",
+            },
+        )
+    return raw_bytes, frames_count, out_fps, uid
+
+
 async def _async_run_cloud_sync(
     hass: HomeAssistant,
     email: str = "",
@@ -233,6 +423,7 @@ async def _async_run_cloud_sync(
             "email": auth_state.get("email", ""),
             "last_sync": domain_data["studio_data"].get("last_cloud_sync", ""),
             "cloud_effects_count": len(domain_data["studio_data"].get("cloud_effects", [])),
+            "cached_previews": 0,
             "message": "Токен Twinkly Cloud не настроен. Войдите в аккаунт для синхронизации.",
         }
 
@@ -241,10 +432,16 @@ async def _async_run_cloud_sync(
     studio["cloud_effects"] = result.get("cloud_effects", [])
     studio["cloud_packs"] = result.get("cloud_packs", [])
     studio["cloud_scenes"] = result.get("cloud_scenes", [])
+    studio["cloud_tags"] = result.get("cloud_tags", [])
     studio["last_cloud_sync"] = result.get(
         "synced_at", datetime.now(timezone.utc).isoformat()
     )
     studio["cloud_diagnostics"] = result.get("diagnostics", {})
+
+    # Cache all real animated previews locally on disk before persisting studio_data
+    cached_previews = await _async_cache_cloud_previews(
+        hass, cloud, studio["cloud_effects"]
+    )
     await _async_save_studio_data(hass)
 
     precompiled_count = 0
@@ -253,7 +450,7 @@ async def _async_run_cloud_sync(
         target_ids = [
             str(e["id"])
             for e in all_gallery
-            if e.get("source") == "cloud"
+            if e.get("source") != "cloud"
         ]
         if target_ids:
             stats = await _async_precompile_effects(hass, effect_ids=target_ids)
@@ -266,6 +463,7 @@ async def _async_run_cloud_sync(
         "cloud_effects_count": len(studio["cloud_effects"]),
         "cloud_packs_count": len(studio["cloud_packs"]),
         "cloud_scenes_count": len(studio["cloud_scenes"]),
+        "cached_previews": cached_previews,
         "diagnostics": studio["cloud_diagnostics"],
         "precompiled_variants": precompiled_count,
     }
@@ -280,11 +478,12 @@ async def _async_precompile_effects(
     domain_data = await _async_ensure_stores_loaded(hass)
     movie_cache: TwinklyMovieCache = domain_data["movie_cache"]
     gallery = _build_merged_gallery(domain_data)
+    explicit_ids = bool(effect_ids)
     if effect_ids:
         id_set = set(effect_ids)
         selected_effects = [e for e in gallery if str(e.get("id")) in id_set]
     else:
-        selected_effects = gallery
+        selected_effects = [e for e in gallery if e.get("source") != "cloud"]
 
     coordinators = _sync_active_coordinators(hass)
     target_coords: list[TwinklyProCoordinator] = []
@@ -296,6 +495,8 @@ async def _async_precompile_effects(
         target_coords.append(coord)
 
     compiled_variants = 0
+    cloud_effects_compiled = 0
+    cloud_sem = asyncio.Semaphore(2)
     for coord in target_coords:
         snap = coord.data
         if not snap or not snap.layout.coordinates:
@@ -306,6 +507,35 @@ async def _async_precompile_effects(
         profile = snap.gestalt.led_profile or "RGB"
         for eff in selected_effects:
             eff_id = str(eff.get("id") or "")
+            if eff.get("source") == "cloud" and eff.get("cloud_uuid"):
+                if not explicit_ids:
+                    continue
+                if cloud_effects_compiled >= 15:
+                    continue
+                cloud_effects_compiled += 1
+
+                async def _compile_cloud_mode(c_eff: dict[str, Any], fm: str, t_coord: TwinklyProCoordinator) -> bool:
+                    async with cloud_sem:
+                        try:
+                            await _async_get_or_compile_cloud_movie(
+                                hass, domain_data, t_coord, c_eff, fm
+                            )
+                            return True
+                        except Exception as err:
+                            _LOGGER.warning(
+                                "Cloud precompile failed for %s (%s): %s",
+                                c_eff.get("id"),
+                                fm,
+                                err,
+                            )
+                            return False
+
+                results = await asyncio.gather(
+                    *(_compile_cloud_mode(eff, fm, coord) for fm in VALID_FIT_MODES)
+                )
+                compiled_variants += sum(1 for ok in results if ok)
+                continue
+
             preset = str(eff.get("preset") or "rainbow_wave")
             if preset not in BUILTIN_EFFECT_PRESETS:
                 preset = "rainbow_wave"
@@ -1240,7 +1470,7 @@ if _HAS_HA:
                 "music_presets": list(MUSIC_PRESET_KEYS),
                 "gallery": _build_merged_gallery(domain_data),
                 "packs": _build_merged_packs(domain_data),
-                "tags": ALL_GALLERY_TAGS,
+                "tags": _build_merged_tags(domain_data),
                 "favorites": list(studio.get("favorites") or []),
                 "scenes": list(studio.get("user_scenes") or []),
                 "cloud_status": _serialize_cloud_status(domain_data),
@@ -1403,16 +1633,91 @@ if _HAS_HA:
             clean_params = validate_effect_params(
                 {**(msg.get("params") or {}), "fit_mode": fit_mode}
             )
-            if msg["target_mode"] == "rt":
-                await coord.async_start_rt_effect(
-                    preset=msg["preset"],
-                    fps=int(msg["fps"]),
-                    params=clean_params,
+            effect_id = msg.get("effect_id")
+            cloud_effect = None
+            if effect_id and str(effect_id).startswith("cloud_"):
+                studio_effs = domain_data["studio_data"].get("cloud_effects") or []
+                cloud_effect = next(
+                    (
+                        e
+                        for e in studio_effs
+                        if isinstance(e, dict)
+                        and str(e.get("id")) == str(effect_id)
+                        and e.get("cloud_uuid")
+                    ),
+                    None,
                 )
-                movie_id = None
+
+            movie_id = None
+            if cloud_effect is not None:
+                target = coord.get_target_coordinator(strict=True)
+                try:
+                    raw_bytes, frames_count, out_fps, uid = (
+                        await _async_get_or_compile_cloud_movie(
+                            hass, domain_data, target, cloud_effect, fit_mode
+                        )
+                    )
+                except Exception as cerr:
+                    raise RuntimeError(
+                        f"Ошибка облачной компиляции Twinkly: {cerr}. Проверьте вход в ☁️ Облако"
+                    ) from cerr
+
+                if msg["target_mode"] == "rt":
+                    await target.async_start_rt_raw_frames(
+                        raw_frames=raw_bytes,
+                        frames_count=frames_count,
+                        fps=out_fps,
+                        label=msg["name"][:32],
+                    )
+                else:
+                    async with target._cmd_lock:
+                        if target.streamer.is_streaming:
+                            await target.streamer.stop()
+                        gestalt = await target.client.get_gestalt()
+                        movie_id = await target.client.upload_movie(
+                            name=msg["name"][:32],
+                            raw_frames=raw_bytes,
+                            frames_number=frames_count,
+                            fps=out_fps,
+                            leds_per_frame=gestalt.number_of_led,
+                            unique_id=uid,
+                            activate=True,
+                        )
+                        target._force_catalog_refresh = True
+                    await target.async_request_refresh()
+            elif msg["target_mode"] == "rt":
+                streamed_media = False
+                if effect_id and movie_cache is not None and str(effect_id).startswith("media_"):
+                    target = coord.get_target_coordinator(strict=True)
+                    gestalt = await target.client.get_gestalt()
+                    layout = await target.client.get_layout()
+                    lh = compute_layout_hash(layout.coordinates)
+                    mac = (gestalt.mac or target.coord_id).lower()
+                    for meta_k, meta_v in list(getattr(movie_cache, "_index", {}).items()):
+                        if (
+                            str(meta_v.get("mac", "")).lower() == mac
+                            and str(meta_v.get("layout_hash", "")) == lh
+                            and str(meta_v.get("effect_id", "")) == str(effect_id)
+                            and str(meta_v.get("fit_mode", "")) == fit_mode
+                        ):
+                            cached_match = await hass.async_add_executor_job(movie_cache.get, meta_k)
+                            if cached_match is not None:
+                                await target.async_start_rt_raw_frames(
+                                    raw_frames=cached_match.raw_bytes,
+                                    frames_count=cached_match.frames_number,
+                                    fps=cached_match.fps,
+                                    label=msg["name"][:32],
+                                )
+                                streamed_media = True
+                            break
+                if not streamed_media:
+                    await coord.async_start_rt_effect(
+                        preset=msg["preset"],
+                        fps=int(msg["fps"]),
+                        params=clean_params,
+                    )
             else:
                 # If an imported media effect already exists in disk cache for this exact layout & fit mode, upload it directly
-                effect_id = msg.get("effect_id")
                 uploaded_from_media_cache = False
                 if effect_id and movie_cache is not None and str(effect_id).startswith("media_"):
                     target = coord.get_target_coordinator(strict=True)
@@ -1542,6 +1847,7 @@ if _HAS_HA:
                     "cloud_status": _serialize_cloud_status(domain_data),
                     "gallery": _build_merged_gallery(domain_data),
                     "packs": _build_merged_packs(domain_data),
+                    "tags": _build_merged_tags(domain_data),
                     "cache_stats": movie_cache.stats() if movie_cache else {},
                 },
             )

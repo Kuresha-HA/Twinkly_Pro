@@ -6,7 +6,7 @@ from typing import Final
 
 DOMAIN: Final = "twinkly_pro"
 NAME: Final = "Twinkly Pro"
-VERSION: Final = "0.7.0"
+VERSION: Final = "0.8.0"
 
 # Configuration keys
 CONF_DEVICES: Final = "devices"

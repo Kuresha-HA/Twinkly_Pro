@@ -229,6 +229,143 @@ class TwinklyRealtimeStreamer:
                 self._close_socket()
                 raise
 
+    async def start_raw_frames_stream(
+        self,
+        raw_frames: bytes,
+        frames_count: int,
+        fps: int = 20,
+        label: str = "cloud",
+        previous_mode: str | None = None,
+    ) -> None:
+        """Switch device to RT mode and stream precompiled raw LED frames over UDP."""
+        if not raw_frames or frames_count < 1:
+            raise ValueError("raw_frames and frames_count >= 1 are required")
+        frame_size = len(raw_frames) // int(frames_count)
+        if frame_size < 1 or frame_size * int(frames_count) != len(raw_frames):
+            raise ValueError(
+                f"raw_frames length ({len(raw_frames)}) must be evenly divisible by frames_count ({frames_count})"
+            )
+
+        async with self._lock:
+            await self._stop_locked(restore_mode=None)
+
+            self.state = RT_STATE_STARTING
+            self.last_error = None
+            self._consecutive_send_errors = 0
+
+            try:
+                if not self.client.raw_token:
+                    await self.client.authenticate()
+
+                if previous_mode is not None:
+                    self._previous_mode = previous_mode
+                else:
+                    try:
+                        curr = await self.client.get_mode()
+                        if curr and curr != "rt":
+                            self._previous_mode = curr
+                    except TwinklyError:
+                        self._previous_mode = self._previous_mode or "off"
+
+                clean_fps = max(MIN_FPS, min(MAX_FPS, int(fps)))
+                await self.client.set_mode("rt")
+                gestalt = await self.client.get_gestalt()
+                caps = DeviceCapabilities.from_gestalt(gestalt)
+
+                self.active_preset = str(label or "cloud")[:32]
+                self.active_params = {"source": "raw_frames"}
+                self._running = True
+                self.state = RT_STATE_RUNNING
+                self._task = asyncio.create_task(
+                    self._raw_stream_loop(
+                        raw_frames=raw_frames,
+                        frames_count=int(frames_count),
+                        frame_size=frame_size,
+                        bytes_per_led=gestalt.bytes_per_led,
+                        fps=clean_fps,
+                        rt_version=caps.rt_protocol_version,
+                    )
+                )
+            except Exception as err:
+                self._running = False
+                self.active_preset = ""
+                self.state = RT_STATE_FAILED
+                self.last_error = str(err)
+                self._close_socket()
+                raise
+
+    async def _raw_stream_loop(
+        self,
+        raw_frames: bytes,
+        frames_count: int,
+        frame_size: int,
+        bytes_per_led: int,
+        fps: int,
+        rt_version: int = 3,
+    ) -> None:
+        """Background loop looping precompiled raw frame slices over UDP."""
+        frame_interval = 1.0 / float(fps)
+        start_time = time.monotonic()
+        last_mode_keepalive = start_time
+        unexpected_failure = False
+        idx = 0
+
+        try:
+            while self._running:
+                now = time.monotonic()
+                if now - last_mode_keepalive > 45.0:
+                    last_mode_keepalive = now
+                    try:
+                        await self.client.set_mode("rt")
+                    except TwinklyError as err:
+                        _LOGGER.debug(
+                            "RT raw keepalive set_mode failed on %s: %s",
+                            self.client.host,
+                            err,
+                        )
+
+                start = idx * frame_size
+                frame = raw_frames[start : start + frame_size]
+                idx = (idx + 1) % frames_count
+
+                await self.send_frame(
+                    frame,
+                    rt_version=rt_version,
+                    bytes_per_led=bytes_per_led,
+                )
+                if self._consecutive_send_errors >= MAX_CONSECUTIVE_SEND_ERRORS:
+                    unexpected_failure = True
+                    self.state = RT_STATE_FAILED
+                    self.last_error = (
+                        f"Stopped RT stream after {self._consecutive_send_errors} consecutive UDP errors"
+                    )
+                    _LOGGER.warning("%s on %s", self.last_error, self.client.host)
+                    break
+
+                work_duration = time.monotonic() - now
+                await asyncio.sleep(max(0.005, frame_interval - work_duration))
+        except asyncio.CancelledError:
+            pass
+        except Exception as err:
+            unexpected_failure = True
+            self.state = RT_STATE_FAILED
+            self.last_error = str(err)
+            _LOGGER.warning("RT raw stream loop error on %s: %s", self.client.host, err)
+        finally:
+            self._running = False
+            self._close_socket()
+            if unexpected_failure:
+                self.active_preset = ""
+                fallback_mode = (
+                    self._previous_mode
+                    if self._previous_mode and self._previous_mode != "rt"
+                    else "off"
+                )
+                try:
+                    await self.client.set_mode(fallback_mode)
+                except TwinklyError:
+                    pass
+
     async def _stream_loop(
         self,
         preset: str,

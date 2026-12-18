@@ -599,6 +599,32 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
             )
         await target.async_request_refresh()
 
+    async def async_start_rt_raw_frames(
+        self,
+        raw_frames: bytes,
+        frames_count: int,
+        fps: int = 20,
+        label: str = "cloud",
+    ) -> None:
+        """Start live UDP Real-Time streaming of precompiled raw LED frames."""
+        target = self.get_target_coordinator(strict=True)
+        if not target.host:
+            raise TwinklyError("Device is offline (no IP address)")
+        prev_mode = (
+            target.data.mode
+            if target.data and target.data.mode and target.data.mode != "rt"
+            else None
+        )
+        async with target._cmd_lock:
+            await target.streamer.start_raw_frames_stream(
+                raw_frames=raw_frames,
+                frames_count=frames_count,
+                fps=fps,
+                label=label,
+                previous_mode=prev_mode,
+            )
+        await target.async_request_refresh()
+
     async def async_stop_rt_effect(self, restore_mode: str | None = None) -> None:
         """Stop live UDP Real-Time streaming and restore previous mode."""
         target = self.get_target_coordinator(strict=True)
