@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "twinkly-pro"
-version = "0.1.0"
+version = "0.6.0"
 description = "Advanced Home Assistant custom integration for Twinkly smart LED lights with grouping, playlists, music mode, effect generator, and embedded Twinkly Studio web panel"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -26,6 +26,7 @@ dev = [
 include = ["custom_components*"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
