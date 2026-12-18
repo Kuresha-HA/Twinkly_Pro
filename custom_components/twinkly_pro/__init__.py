@@ -240,27 +240,84 @@ def _build_merged_tags(domain_data: dict[str, Any]) -> list[dict[str, str]]:
     return merged
 
 
+_EXT_RANK: dict[str, int] = {
+    ".gif": 4,
+    ".webp": 4,
+    ".mp4": 3,
+    ".webm": 3,
+    ".png": 1,
+    ".jpg": 1,
+    ".jpeg": 1,
+}
+
+
+def _preview_url_ext(url: str) -> str:
+    clean = (url or "").split("?", 1)[0].split("#", 1)[0].lower()
+    for ext in _EXT_RANK:
+        if clean.endswith(ext):
+            return ext
+    return ""
+
+
 async def _async_cache_cloud_previews(
     hass: HomeAssistant,
     cloud: TwinklyCloudClient,
     cloud_effects: list[dict[str, Any]],
-) -> int:
-    """Download and cache real Twinkly Cloud animated previews locally (up to 600)."""
+) -> tuple[int, dict[str, int]]:
+    """Download and cache best-quality Twinkly Cloud previews locally (upgrading stale static images)."""
     preview_dir = Path(hass.config.path(".storage", "twinkly_pro_media", "cloud_previews"))
     preview_dir.mkdir(parents=True, exist_ok=True)
     sem = asyncio.Semaphore(12)
     cached_count = 0
-    allowed_exts = (".gif", ".webp", ".png", ".jpg", ".jpeg", ".mp4", ".webm")
+    summary: dict[str, int] = {
+        "cached_gif": 0,
+        "cached_video": 0,
+        "cached_static": 0,
+        "upgraded_from_static": 0,
+        "download_failed": 0,
+    }
+    allowed_exts = tuple(_EXT_RANK.keys())
 
-    def _find_existing(safe_id: str) -> str | None:
+    def _find_best_existing(safe_id: str) -> tuple[str | None, list[Path]]:
+        found_paths: list[Path] = []
+        best_ext: str | None = None
+        best_rank = -1
         for ext in allowed_exts:
             p = preview_dir / f"{safe_id}{ext}"
             try:
                 if p.is_file() and p.stat().st_size > 0:
-                    return ext
+                    found_paths.append(p)
+                    rk = _EXT_RANK[ext]
+                    if rk > best_rank:
+                        best_rank = rk
+                        best_ext = ext
             except OSError:
                 continue
-        return None
+        return best_ext, found_paths
+
+    def _apply_local(eff: dict[str, Any], safe_id: str, ext: str) -> None:
+        local_url = f"{_MEDIA_STATIC_PATH}/cloud_previews/{safe_id}{ext}"
+        if ext in (".mp4", ".webm"):
+            eff["video_url"] = local_url
+            eff["preview_url"] = ""
+            summary["cached_video"] += 1
+        else:
+            eff["preview_url"] = local_url
+            eff["video_url"] = ""
+            if ext in (".gif", ".webp"):
+                summary["cached_gif"] += 1
+            else:
+                summary["cached_static"] += 1
+
+    def _write_and_cleanup(safe_id: str, ext: str, data: bytes, old_paths: list[Path]) -> None:
+        out_path = preview_dir / f"{safe_id}{ext}"
+        out_path.write_bytes(data)
+        for old_p in old_paths:
+            if old_p != out_path:
+                try:
+                    old_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     async def _process_one(eff: dict[str, Any]) -> None:
         nonlocal cached_count
@@ -271,47 +328,80 @@ async def _async_cache_cloud_previews(
         )[:64]
         if not safe_id:
             return
-        remote_url = str(
-            eff.get("remote_preview_url")
-            or eff.get("video_url")
-            or eff.get("preview_url")
-            or ""
-        ).strip()
-        if remote_url.startswith("/twinkly_pro_media/"):
-            remote_url = ""
+
+        # Collect candidate remote URLs (ignore already-local /twinkly_pro_media/ paths)
+        remote_cands: list[tuple[int, str]] = []
+        for raw_u in (
+            eff.get("preview_url"),
+            eff.get("video_url"),
+            eff.get("remote_preview_url"),
+        ):
+            u = str(raw_u or "").strip()
+            if not u or u.startswith("/twinkly_pro_media/"):
+                continue
+            if not u.startswith(("http://", "https://")):
+                continue
+            u_ext = _preview_url_ext(u)
+            rk = _EXT_RANK.get(u_ext, 2)  # extensionless gets rank 2 so we download & sniff magic bytes
+            if all(existing_u != u for _, existing_u in remote_cands):
+                remote_cands.append((rk, u))
+
+        # Prefer highest rank: .gif/.webp (4) > .mp4/.webm (3) > unknown (2) > .png/.jpg (1)
+        remote_cands.sort(key=lambda pair: -pair[0])
+        best_remote_rank = remote_cands[0][0] if remote_cands else 0
+        best_remote_url = remote_cands[0][1] if remote_cands else ""
 
         async with sem:
-            existing_ext = await hass.async_add_executor_job(_find_existing, safe_id)
-            if existing_ext:
-                local_url = f"{_MEDIA_STATIC_PATH}/cloud_previews/{safe_id}{existing_ext}"
-                if existing_ext in (".mp4", ".webm"):
-                    eff["video_url"] = local_url
-                else:
-                    eff["preview_url"] = local_url
+            existing_ext, existing_paths = await hass.async_add_executor_job(
+                _find_best_existing, safe_id
+            )
+            existing_rank = _EXT_RANK.get(existing_ext, 0) if existing_ext else 0
+
+            # Reuse cached file if it is already at least as good as the best remote URL
+            if existing_ext and existing_rank >= best_remote_rank:
+                _apply_local(eff, safe_id, existing_ext)
                 cached_count += 1
                 return
 
-            if not remote_url:
+            if not best_remote_url:
+                if existing_ext:
+                    _apply_local(eff, safe_id, existing_ext)
+                    cached_count += 1
                 return
-            downloaded = await cloud.download_preview(remote_url)
+
+            # Try downloading candidates in descending quality order
+            downloaded = None
+            for _, cand_url in remote_cands:
+                downloaded = await cloud.download_preview(cand_url)
+                if downloaded:
+                    break
+
             if not downloaded:
+                summary["download_failed"] += 1
+                if existing_ext:
+                    _apply_local(eff, safe_id, existing_ext)
+                    cached_count += 1
                 return
+
             data, ext = downloaded
-            out_path = preview_dir / f"{safe_id}{ext}"
+            if existing_ext and existing_rank == 1 and _EXT_RANK.get(ext, 0) >= 3:
+                summary["upgraded_from_static"] += 1
             try:
-                await hass.async_add_executor_job(out_path.write_bytes, data)
+                await hass.async_add_executor_job(
+                    _write_and_cleanup, safe_id, ext, data, existing_paths
+                )
             except OSError as err:
-                _LOGGER.debug("Failed writing preview cache %s: %s", out_path, err)
+                _LOGGER.debug("Failed writing preview cache %s: %s", safe_id, err)
+                if existing_ext:
+                    _apply_local(eff, safe_id, existing_ext)
+                    cached_count += 1
                 return
-            local_url = f"{_MEDIA_STATIC_PATH}/cloud_previews/{safe_id}{ext}"
-            if ext in (".mp4", ".webm"):
-                eff["video_url"] = local_url
-            else:
-                eff["preview_url"] = local_url
+
+            _apply_local(eff, safe_id, ext)
             cached_count += 1
 
     await asyncio.gather(*(_process_one(eff) for eff in cloud_effects[:600]))
-    return cached_count
+    return cached_count, summary
 
 
 async def _async_get_or_compile_cloud_movie(
@@ -439,9 +529,11 @@ async def _async_run_cloud_sync(
     studio["cloud_diagnostics"] = result.get("diagnostics", {})
 
     # Cache all real animated previews locally on disk before persisting studio_data
-    cached_previews = await _async_cache_cloud_previews(
+    cached_previews, preview_cache_summary = await _async_cache_cloud_previews(
         hass, cloud, studio["cloud_effects"]
     )
+    if isinstance(studio["cloud_diagnostics"], dict):
+        studio["cloud_diagnostics"]["preview_cache_summary"] = preview_cache_summary
     await _async_save_studio_data(hass)
 
     precompiled_count = 0

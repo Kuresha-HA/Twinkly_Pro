@@ -1344,8 +1344,14 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
         diag = res["diagnostics"]
         assert all(code == 200 for code in diag["endpoints_probed"].values())
         assert diag["with_gif_preview"] == 3
+        assert diag["with_video_preview"] == 1
         assert diag["with_any_preview"] == 4
         assert diag["user_custom_count"] == 1
+        assert len(diag["custom_effects_sample"]) == 1
+        assert diag["custom_effects_sample"][0]["name"] == "Ukraine - 1"
+        assert diag["custom_effects_sample"][0]["preview_ext"] == ".gif"
+        assert "https://" not in str(diag["custom_effects_sample"])
+        assert diag["static_or_missing_sample"] == []
         assert "store" in diag["categories_found"]
         assert "MEDIA" in diag["types_found"] and "JS" in diag["types_found"]
         assert secret_tok not in str(diag)
@@ -1591,6 +1597,43 @@ async def test_rt_streamer_raw_frames_stream() -> None:
     assert len(sent_frames) >= 2
     assert sent_frames[0] == f0
     assert sent_frames[1] == f1
+
+
+@pytest.mark.asyncio
+async def test_cloud_download_preview_magic_byte_sniffing() -> None:
+    """Verify download_preview() detects .gif, .mp4, and .webp via magic bytes for extensionless octet-stream URLs."""
+    gif_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"
+    mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"
+    webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 "
+
+    async def handle_gif(request: web.Request) -> web.Response:
+        return web.Response(body=gif_bytes, content_type="application/octet-stream")
+
+    async def handle_mp4(request: web.Request) -> web.Response:
+        return web.Response(body=mp4_bytes, content_type="application/octet-stream")
+
+    async def handle_webp(request: web.Request) -> web.Response:
+        return web.Response(body=webp_bytes, content_type="application/octet-stream")
+
+    app = web.Application()
+    app.router.add_get("/blob/1", handle_gif)
+    app.router.add_get("/blob/2", handle_mp4)
+    app.router.add_get("/blob/3", handle_webp)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    try:
+        cloud = TwinklyCloudClient()
+        assert await cloud.download_preview(f"http://127.0.0.1:{port}/blob/1") == (gif_bytes, ".gif")
+        assert await cloud.download_preview(f"http://127.0.0.1:{port}/blob/2") == (mp4_bytes, ".mp4")
+        assert await cloud.download_preview(f"http://127.0.0.1:{port}/blob/3") == (webp_bytes, ".webp")
+        await cloud.close()
+    finally:
+        await runner.cleanup()
 
 
 

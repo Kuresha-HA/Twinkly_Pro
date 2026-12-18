@@ -1039,6 +1039,25 @@ def _is_video_url(url: str) -> bool:
     return _url_ext(url) in (".mp4", ".webm")
 
 
+def _sniff_media_ext(data: bytes) -> str:
+    """Detect image/video extension from magic bytes when Content-Type or URL lacks extension."""
+    if len(data) < 12:
+        return ""
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[4:8] == b"ftyp":
+        return ".mp4"
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return ".webm"
+    return ""
+
+
 def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
     """Extract (preview_url, video_url) from Twinkly Cloud `previews` object or fallback fields."""
     candidates_video: list[str] = []
@@ -1112,6 +1131,17 @@ def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
         "icon",
     ):
         _collect(item.get(ikey))
+
+    # Fallback: inspect contentUrl / content.url only if no animated preview was found
+    has_animated = bool(candidates_video) or any(
+        _url_ext(u) in (".gif", ".webp") for u in candidates_image
+    )
+    if not has_animated:
+        content_url = _safe_url(item.get("contentUrl"))
+        if not content_url and isinstance(item.get("content"), dict):
+            content_url = _safe_url(item["content"].get("url"))
+        if content_url and _url_ext(content_url) in _ALLOWED_PREVIEW_EXTS:
+            _collect(content_url)
 
     preview_url = candidates_image[0] if candidates_image else ""
     video_url = candidates_video[0] if candidates_video else ""
@@ -1489,6 +1519,7 @@ class TwinklyCloudClient:
         # Probe real verified Twinkly Cloud endpoints in parallel (v4 first for animated .gif previews)
         effect_sources = [
             "/v4/effects/source?custom=all&fields=meta",
+            "/v4/effects/source?category=custom&all=true&fields=meta",
             "/v4/effects/source?all=true&fields=meta",
             "/v4/effects/source?searchMode=and&all=true&category=store&fields=meta",
             "/v2/effects/source?searchMode=and&all=true&category=store",
@@ -1794,8 +1825,31 @@ class TwinklyCloudClient:
         categories_found = sorted({str(e.get("cloud_category") or "") for e in cloud_effects if e.get("cloud_category")})
         types_found = sorted({str(e.get("cloud_type") or "") for e in cloud_effects if e.get("cloud_type")})
         with_gif_preview = sum(1 for e in cloud_effects if _url_ext(str(e.get("preview_url") or "")) == ".gif")
+        with_video_preview = sum(1 for e in cloud_effects if e.get("video_url"))
         with_any_preview = sum(1 for e in cloud_effects if e.get("preview_url") or e.get("video_url"))
         user_custom_count = sum(1 for e in cloud_effects if e.get("is_user_custom"))
+
+        custom_effects_sample: list[dict[str, Any]] = []
+        static_or_missing_sample: list[dict[str, Any]] = []
+        for eff in cloud_effects:
+            raw_rec = merged_raw_by_uuid.get(str(eff.get("cloud_uuid") or "")) or {}
+            p_raw = raw_rec.get("previews")
+            p_keys = sorted(str(k) for k in p_raw.keys())[:10] if isinstance(p_raw, dict) else []
+            p_ext = _url_ext(str(eff.get("preview_url") or ""))
+            v_ext = _url_ext(str(eff.get("video_url") or ""))
+            sample_entry = {
+                "name": str(eff.get("name") or "")[:40],
+                "type": str(eff.get("cloud_type") or ""),
+                "category": str(eff.get("cloud_category") or ""),
+                "preview_ext": p_ext,
+                "video_ext": v_ext,
+                "previews_keys": p_keys,
+            }
+            if eff.get("is_user_custom") and len(custom_effects_sample) < 40:
+                custom_effects_sample.append(sample_entry)
+            is_animated = p_ext in (".gif", ".webp") or v_ext in (".mp4", ".webm")
+            if not is_animated and len(static_or_missing_sample) < 20:
+                static_or_missing_sample.append(sample_entry)
 
         diagnostics: dict[str, Any] = {
             "endpoints_probed": probed_status,
@@ -1805,10 +1859,13 @@ class TwinklyCloudClient:
             "found_tags": len(cloud_tags),
             "found_scenes": len(cloud_scenes),
             "with_gif_preview": with_gif_preview,
+            "with_video_preview": with_video_preview,
             "with_any_preview": with_any_preview,
             "user_custom_count": user_custom_count,
             "categories_found": categories_found,
             "types_found": types_found,
+            "custom_effects_sample": custom_effects_sample,
+            "static_or_missing_sample": static_or_missing_sample,
         }
         if verbose_log:
             _LOGGER.warning(
@@ -1872,11 +1929,11 @@ class TwinklyCloudClient:
                     if cl and cl.isdigit() and int(cl) > max_bytes:
                         return None
                     ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                    ext = _PREVIEW_CONTENT_TYPE_EXT.get(ctype) or _url_ext(clean_url)
-                    if ext not in _ALLOWED_PREVIEW_EXTS:
-                        return None
                     data = await resp.read()
                     if not data or len(data) > max_bytes:
+                        return None
+                    ext = _PREVIEW_CONTENT_TYPE_EXT.get(ctype) or _url_ext(clean_url) or _sniff_media_ext(data)
+                    if ext not in _ALLOWED_PREVIEW_EXTS:
                         return None
                     return data, ext
             except Exception as err:
