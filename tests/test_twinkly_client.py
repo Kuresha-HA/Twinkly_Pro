@@ -1177,7 +1177,7 @@ def test_movie_cache_persistence_all_modes_and_lru(tmp_path: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_cloud_effects_catalog_sync_and_packs() -> None:
-    """Verify TwinklyCloudClient.fetch_cloud_effects_catalog() hits real /v4 and /v2 effects/source endpoints."""
+    """Verify v0.8.1 cloud sync prioritizes v4 animated .gif previews, parses layoutType/userAttributes, and auto-generates packs with zero 404s."""
     from custom_components.twinkly_pro.twinkly_client import (
         ALL_GALLERY_TAGS,
         CURATED_EFFECT_PACKS,
@@ -1197,8 +1197,40 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
     async def handle_objects(request: web.Request) -> web.Response:
         return web.json_response([{"id": "obj7", "name": "Living Room"}])
 
+    async def handle_devices(request: web.Request) -> web.Response:
+        return web.json_response({"devices": []})
+
+    async def handle_installations(request: web.Request) -> web.Response:
+        return web.json_response({"installations": []})
+
     async def handle_v4_source(request: web.Request) -> web.Response:
-        assert request.query.get("custom") == "all"
+        if request.query.get("all") == "true":
+            return web.json_response(
+                {
+                    "effects": [
+                        {
+                            "uuid": "u-store-2",
+                            "name": "Frozen Auroras",
+                            "type": "MEDIA",
+                            "category": "store",
+                            "tags": ["Frozen", "Christmas"],
+                            "previews": {
+                                "default": "https://cdn.example.com/aurora.gif",
+                            },
+                        },
+                        {
+                            "uuid": "u-store-3",
+                            "name": "Reindeer",
+                            "type": "MEDIA",
+                            "category": "store",
+                            "tags": ["Christmas"],
+                            "previews": {
+                                "default": "https://cdn.example.com/reindeer.gif",
+                            },
+                        },
+                    ]
+                }
+            )
         return web.json_response(
             {
                 "effects": [
@@ -1206,8 +1238,9 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
                         "uuid": "u-custom-1",
                         "name": "Ukraine - 1",
                         "type": "MEDIA",
-                        "category": "custom",
-                        "section": "custom",
+                        "category": "default",
+                        "userAttributes": {"custom": True, "favorite": True},
+                        "geometryType": "curtain",
                         "tags": ["Celebration"],
                         "ledProfiles": ["RGB", "RGBW"],
                         "layoutTypes": ["2d"],
@@ -1252,36 +1285,21 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
                         "name": "Frozen Auroras",
                         "type": "MEDIA",
                         "category": "store",
+                        "layoutType": "2d",
                         "tags": ["Frozen"],
-                        "imageUrl": "https://cdn.example.com/aurora.webp",
+                        "imageUrl": "https://cdn.example.com/aurora.jpg",
                     },
                 ]
             }
         )
 
-    async def handle_packs(request: web.Request) -> web.Response:
-        return web.json_response(
-            {
-                "packs": [
-                    {
-                        "id": "p1",
-                        "name": "Holiday Bundle",
-                        "effects": [{"uuid": "u-store-1"}, "u-store-2"],
-                    }
-                ]
-            }
-        )
-
-    async def handle_tags(request: web.Request) -> web.Response:
-        return web.json_response({"tags": [{"name": "Christmas"}, "Pixelart", "2026"]})
-
     app = web.Application()
     app.router.add_get("/v2/users/me", handle_users_me)
+    app.router.add_get("/v2/devices", handle_devices)
     app.router.add_get("/v2/objects", handle_objects)
+    app.router.add_get("/v3/installations", handle_installations)
     app.router.add_get("/v4/effects/source", handle_v4_source)
     app.router.add_get("/v2/effects/source", handle_v2_source)
-    app.router.add_get("/v2/effects/source/packs", handle_packs)
-    app.router.add_get("/v2/effects/source/tags", handle_tags)
 
     runner = web.AppRunner(app)
     await runner.setup()
@@ -1299,10 +1317,12 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
         res = await cloud.fetch_cloud_effects_catalog(verbose_log=True)
         assert res["authenticated"] is True
         by_id = {e["id"]: e for e in res["cloud_effects"]}
-        assert set(by_id.keys()) == {"cloud_u-custom-1", "cloud_u-store-1", "cloud_u-store-2"}
+        assert set(by_id.keys()) == {"cloud_u-custom-1", "cloud_u-store-1", "cloud_u-store-2", "cloud_u-store-3"}
 
         custom_eff = by_id["cloud_u-custom-1"]
         assert custom_eff["is_user_custom"] is True
+        assert custom_eff["cloud_favorite"] is True
+        assert custom_eff["geometry_type"] == "curtain"
         assert custom_eff["preview_url"] == "https://cdn.example.com/ukraine1.gif"
         assert custom_eff["preset"] == "horizontal_flag"
         assert "Custom" in custom_eff["tags"]
@@ -1315,15 +1335,28 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
         assert "Christmas" in store1["tags"] and "Ambience" in store1["tags"]
         assert store1["cloud_section"] == "downloaded"
 
+        # /v4 .gif wins over /v2 .jpg and singular layoutType is preserved
         store2 = by_id["cloud_u-store-2"]
-        assert store2["preview_url"] == "https://cdn.example.com/aurora.webp"
+        assert store2["preview_url"] == "https://cdn.example.com/aurora.gif"
+        assert "2d" in store2["layout_types"]
 
-        assert len(res["cloud_packs"]) == 1
-        assert res["cloud_packs"][0]["effect_ids"] == ["cloud_u-store-1", "cloud_u-store-2"]
-        tag_ids = {t["id"] for t in res["cloud_tags"]}
-        assert "2026" in tag_ids and "Pixelart" in tag_ids
-        assert "/v4/effects/source?custom=all&fields=meta" in res["diagnostics"]["ok_endpoints"]
-        assert secret_tok not in str(res["diagnostics"])
+        # Zero 404 calls
+        diag = res["diagnostics"]
+        assert all(code == 200 for code in diag["endpoints_probed"].values())
+        assert diag["with_gif_preview"] == 3
+        assert diag["with_any_preview"] == 4
+        assert diag["user_custom_count"] == 1
+        assert "store" in diag["categories_found"]
+        assert "MEDIA" in diag["types_found"] and "JS" in diag["types_found"]
+        assert secret_tok not in str(diag)
+
+        # Auto-generated cloud packs include user custom uploads pack and tag packs (>= 2 items)
+        packs_by_id = {p["id"]: p for p in res["cloud_packs"]}
+        assert "cloud_pack_my_uploads" in packs_by_id
+        assert packs_by_id["cloud_pack_my_uploads"]["effect_ids"] == ["cloud_u-custom-1"]
+        assert "cloud_pack_christmas" in packs_by_id
+        assert len(packs_by_id["cloud_pack_christmas"]["effect_ids"]) == 3
+        assert "/v4/effects/source?all=true&fields=meta" in diag["ok_endpoints"]
         await cloud.close()
     finally:
         cloud_mod.TWINKLY_CLOUD_BASE = old_base

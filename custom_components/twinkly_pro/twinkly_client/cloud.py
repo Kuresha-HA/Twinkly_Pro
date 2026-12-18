@@ -1048,15 +1048,26 @@ def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
         u = _safe_url(url_raw)
         if not u:
             return
+        ext = _url_ext(u)
         if _is_video_url(u):
             if prefer_animated:
                 candidates_video.insert(0, u)
             elif u not in candidates_video:
                 candidates_video.append(u)
         else:
-            if prefer_animated:
-                candidates_image.insert(0, u)
-            elif u not in candidates_image:
+            is_anim_img = prefer_animated or ext in (".gif", ".webp")
+            if u in candidates_image:
+                if is_anim_img and candidates_image[0] != u:
+                    candidates_image.remove(u)
+                    candidates_image.insert(0, u)
+                return
+            if is_anim_img:
+                # Insert animated images ahead of static .jpg/.png while keeping existing animated order
+                insert_pos = 0
+                while insert_pos < len(candidates_image) and _url_ext(candidates_image[insert_pos]) in (".gif", ".webp"):
+                    insert_pos += 1
+                candidates_image.insert(insert_pos, u)
+            else:
                 candidates_image.append(u)
 
     def _walk_previews(node: Any, depth: int = 0) -> None:
@@ -1475,9 +1486,11 @@ class TwinklyCloudClient:
                     paginated_effects[initial_path] = collected
                     _record_ok(initial_path, first_data, count_override=len(collected))
 
-        # Probe real Twinkly Cloud endpoints in parallel
+        # Probe real verified Twinkly Cloud endpoints in parallel (v4 first for animated .gif previews)
         effect_sources = [
             "/v4/effects/source?custom=all&fields=meta",
+            "/v4/effects/source?all=true&fields=meta",
+            "/v4/effects/source?searchMode=and&all=true&category=store&fields=meta",
             "/v2/effects/source?searchMode=and&all=true&category=store",
             "/v2/effects/source?all=true",
         ]
@@ -1486,16 +1499,13 @@ class TwinklyCloudClient:
             "/v2/devices",
             "/v2/objects",
             "/v3/installations",
-            "/v2/effects/source/packs",
-            "/v2/effects/source/tags",
-            "/v2/effects/source/categories",
         ]
         await asyncio.gather(
             *(_fetch_effects_paginated(p) for p in effect_sources),
             *(_probe_path(p) for p in meta_endpoints),
         )
 
-        # Merge raw effect records, preferring /v4/effects/source over /v2/effects/source
+        # Merge raw effect records, preferring /v4/effects/source and animated .gif/.webp/.mp4 previews
         merged_raw_by_uuid: dict[str, dict[str, Any]] = {}
         ordered_uuids: list[str] = []
 
@@ -1510,6 +1520,17 @@ class TwinklyCloudClient:
                         seen_l.add(tv.lower())
                         out.append(tv)
             return out
+
+        def _preview_rank(rec: dict[str, Any]) -> int:
+            p_u, v_u = _extract_preview_urls(rec)
+            if v_u:
+                return 3
+            ext = _url_ext(p_u)
+            if ext in (".gif", ".webp"):
+                return 2
+            if p_u:
+                return 1
+            return 0
 
         for src_path in effect_sources:
             for item in paginated_effects.get(src_path, []):
@@ -1535,9 +1556,20 @@ class TwinklyCloudClient:
                     )
                     if combined_tags:
                         existing["tags"] = combined_tags
-                    if not existing.get("previews") and item.get("previews"):
+                    if _preview_rank(item) > _preview_rank(existing):
+                        if item.get("previews"):
+                            existing["previews"] = item["previews"]
+                        for pk in ("imageUrl", "image_url", "previewUrl", "preview_url", "videoUrl", "video_url", "gifUrl", "gif_url", "thumbnailUrl", "thumbnail_url"):
+                            if item.get(pk):
+                                existing[pk] = item[pk]
+                    elif not existing.get("previews") and item.get("previews"):
                         existing["previews"] = item["previews"]
-                    for fill_k in ("imageUrl", "previewUrl", "preview_url", "videoUrl", "video_url", "gifUrl", "thumbnailUrl", "layoutTypes", "ledProfiles", "section", "category", "type", "fps", "duration", "description", "packId", "pack_id"):
+                    for fill_k in (
+                        "imageUrl", "previewUrl", "preview_url", "videoUrl", "video_url",
+                        "gifUrl", "thumbnailUrl", "layoutTypes", "layoutType", "geometryType",
+                        "userAttributes", "ledProfiles", "section", "category", "type",
+                        "fps", "duration", "description", "packId", "pack_id",
+                    ):
                         if not existing.get(fill_k) and item.get(fill_k):
                             existing[fill_k] = item[fill_k]
 
@@ -1551,11 +1583,6 @@ class TwinklyCloudClient:
                 seen_tag_l.add(clean.lower())
                 discovered_tag_names.append(clean)
 
-        for tpath in ("/v2/effects/source/tags", "/v2/effects/source/categories"):
-            if tpath in payloads:
-                for tn in _extract_cloud_tags_from_body(payloads[tpath]):
-                    _add_tag_name(tn)
-
         for raw_uuid in ordered_uuids:
             item = merged_raw_by_uuid[raw_uuid]
             eff_id = f"cloud_{raw_uuid}"
@@ -1563,7 +1590,16 @@ class TwinklyCloudClient:
             cloud_type = str(item.get("type") or "MEDIA").upper()
             cloud_category = str(item.get("category") or "").strip().lower()
             cloud_section = str(item.get("section") or "").strip().lower()
-            is_user_custom = cloud_category == "custom" or cloud_section == "custom"
+            user_attrs = item.get("userAttributes") if isinstance(item.get("userAttributes"), dict) else {}
+            is_user_custom = bool(
+                cloud_category == "custom"
+                or cloud_section == "custom"
+                or user_attrs.get("custom")
+            )
+            cloud_favorite = bool(
+                user_attrs.get("favorite") or user_attrs.get("isFavorite")
+            )
+            geometry_type = str(item.get("geometryType") or item.get("geometry_type") or "").strip().lower()
 
             led_profiles_raw = item.get("ledProfiles") or item.get("led_profiles") or []
             led_profiles = (
@@ -1572,11 +1608,17 @@ class TwinklyCloudClient:
                 else []
             )
             layout_types_raw = item.get("layoutTypes") or item.get("layout_types") or []
-            layout_types = (
-                [str(lt).lower() for lt in layout_types_raw if lt]
-                if isinstance(layout_types_raw, list)
-                else []
-            )
+            if isinstance(layout_types_raw, list):
+                layout_types = [str(lt).lower() for lt in layout_types_raw if lt]
+            elif isinstance(layout_types_raw, str) and layout_types_raw.strip():
+                layout_types = [layout_types_raw.strip().lower()]
+            else:
+                layout_types = []
+            singular_layout = item.get("layoutType") or item.get("layout_type")
+            if isinstance(singular_layout, str) and singular_layout.strip():
+                sl = singular_layout.strip().lower()
+                if sl not in layout_types:
+                    layout_types.append(sl)
 
             tags = _merge_tags(item.get("tags") or item.get("categories") or [], [])
             if is_user_custom and "custom" not in {t.lower() for t in tags}:
@@ -1608,6 +1650,8 @@ class TwinklyCloudClient:
                     "cloud_category": cloud_category,
                     "cloud_section": cloud_section,
                     "is_user_custom": is_user_custom,
+                    "cloud_favorite": cloud_favorite,
+                    "geometry_type": geometry_type,
                     "led_profiles": led_profiles,
                     "layout_types": layout_types,
                     "preset": preset,
@@ -1641,55 +1685,72 @@ class TwinklyCloudClient:
                 }
             )
 
-        # Normalize packs from /v2/effects/source/packs and any nested pack records
-        raw_packs: list[dict[str, Any]] = []
-        packs_body = payloads.get("/v2/effects/source/packs")
-        if isinstance(packs_body, list):
-            raw_packs.extend([x for x in packs_body if isinstance(x, dict)])
-        elif isinstance(packs_body, dict):
-            for key in ("packs", "bundles", "collections", "items", "data", "results"):
-                sub = packs_body.get(key)
-                if isinstance(sub, list):
-                    raw_packs.extend([x for x in sub if isinstance(x, dict)])
-                    break
-        if not raw_packs:
-            dummy_effs: list[dict[str, Any]] = []
-            for p_body in payloads.values():
-                _walk_candidate_records(p_body, dummy_effs, raw_packs, depth=0)
-
+        # Auto-generate real Cloud Packs from synced cloud_effects grouped by real tags
+        pack_presets: dict[str, tuple[str, str]] = {
+            "christmas": ("Christmas", "linear-gradient(135deg, #450a0a 0%, #dc2626 55%, #166534 100%)"),
+            "frozen": ("Frozen", "linear-gradient(135deg, #0f172a 0%, #1d4ed8 55%, #38bdf8 100%)"),
+            "halloween": ("Halloween", "linear-gradient(135deg, #2e1065 0%, #ea580c 60%, #facc15 100%)"),
+            "gaming": ("Gaming", "linear-gradient(135deg, #09090b 0%, #7c3aed 55%, #00f0ff 100%)"),
+            "pixelart": ("Pixel Art", "linear-gradient(135deg, #1e1b4b 0%, #e11d48 55%, #facc15 100%)"),
+            "celebration": ("Celebration", "linear-gradient(135deg, #3b0764 0%, #ec4899 55%, #f59e0b 100%)"),
+            "ambience": ("Ambience", "linear-gradient(135deg, #064e3b 0%, #0284c7 55%, #7e22ce 100%)"),
+            "art": ("Art", "linear-gradient(135deg, #311042 0%, #db2777 50%, #06b6d4 100%)"),
+            "3d": ("3D Effects", "linear-gradient(135deg, #0f172a 0%, #6366f1 55%, #06b6d4 100%)"),
+            "advent": ("Advent", "linear-gradient(135deg, #451a03 0%, #ea580c 55%, #fde047 100%)"),
+            "10years": ("10Years Gold", "linear-gradient(135deg, #451a03 0%, #d97706 55%, #fef08a 100%)"),
+            "2024": ("Collection 2024", "linear-gradient(135deg, #1e1b4b 0%, #4f46e5 55%, #38bdf8 100%)"),
+            "2025": ("Collection 2025", "linear-gradient(135deg, #3b0764 0%, #a855f7 55%, #ec4899 100%)"),
+            "store": ("Twinkly Store", "linear-gradient(135deg, #082f49 0%, #0284c7 55%, #6366f1 100%)"),
+        }
         cloud_packs: list[dict[str, Any]] = []
         seen_pack_ids: set[str] = set()
-        for item in raw_packs:
-            raw_pid = str(item.get("id") or item.get("uuid") or "").strip()
-            if not raw_pid:
+
+        # Dedicated pack for user's personal cloud uploads
+        custom_ids = [e["id"] for e in cloud_effects if e.get("is_user_custom")]
+        if custom_ids:
+            cloud_packs.append(
+                {
+                    "id": "cloud_pack_my_uploads",
+                    "name": "Мои облачные эффекты",
+                    "category": "Custom",
+                    "description": f"Ваши личные загруженные эффекты из облака ({len(custom_ids)} шт.)",
+                    "accent_gradient": "linear-gradient(135deg, #451a03 0%, #f59e0b 55%, #ec4899 100%)",
+                    "effect_ids": custom_ids,
+                    "source": "cloud",
+                }
+            )
+            seen_pack_ids.add("cloud_pack_my_uploads")
+
+        tag_buckets: dict[str, tuple[str, list[str]]] = {}
+        for eff in cloud_effects:
+            for tn in eff.get("tags") or []:
+                key_l = tn.lower()
+                if key_l == "custom":
+                    continue
+                if key_l not in tag_buckets:
+                    tag_buckets[key_l] = (tn, [])
+                if eff["id"] not in tag_buckets[key_l][1]:
+                    tag_buckets[key_l][1].append(eff["id"])
+
+        for key_l, (display_tag, eids) in sorted(tag_buckets.items(), key=lambda kv: (-len(kv[1][1]), kv[0])):
+            if len(eids) < 2:
                 continue
-            pid = f"cloud_pack_{raw_pid}"
+            slug = "".join(ch if ch.isalnum() else "_" for ch in key_l).strip("_") or "tag"
+            pid = f"cloud_pack_{slug}"
             if pid in seen_pack_ids:
                 continue
             seen_pack_ids.add(pid)
-            raw_eids = (
-                item.get("effect_ids")
-                or item.get("effectIds")
-                or item.get("effects")
-                or item.get("effectUuids")
-                or []
+            pack_name, grad = pack_presets.get(
+                key_l,
+                (display_tag, "linear-gradient(135deg, #1e1b4b 0%, #6366f1 55%, #ec4899 100%)"),
             )
-            eids: list[str] = []
-            if isinstance(raw_eids, list):
-                for e in raw_eids:
-                    if isinstance(e, dict):
-                        eid = e.get("uuid") or e.get("id")
-                        if eid:
-                            eids.append(f"cloud_{eid}")
-                    elif e:
-                        eids.append(f"cloud_{e}")
             cloud_packs.append(
                 {
                     "id": pid,
-                    "name": str(item.get("name") or item.get("title") or "Cloud Pack"),
-                    "category": str(item.get("category") or "Cloud"),
-                    "description": str(item.get("description") or "Набор из облака Twinkly"),
-                    "accent_gradient": "linear-gradient(135deg, #1e1b4b 0%, #6366f1 55%, #ec4899 100%)",
+                    "name": pack_name,
+                    "category": display_tag,
+                    "description": f"Реальные облачные эффекты по тегу «{display_tag}» ({len(eids)} шт.)",
+                    "accent_gradient": grad,
                     "effect_ids": eids,
                     "source": "cloud",
                 }
@@ -1730,6 +1791,12 @@ class TwinklyCloudClient:
         non_zero = [s for s in probed_status.values() if s > 0]
         auth_ok = bool(not non_zero or any(s not in (401, 403) for s in non_zero))
 
+        categories_found = sorted({str(e.get("cloud_category") or "") for e in cloud_effects if e.get("cloud_category")})
+        types_found = sorted({str(e.get("cloud_type") or "") for e in cloud_effects if e.get("cloud_type")})
+        with_gif_preview = sum(1 for e in cloud_effects if _url_ext(str(e.get("preview_url") or "")) == ".gif")
+        with_any_preview = sum(1 for e in cloud_effects if e.get("preview_url") or e.get("video_url"))
+        user_custom_count = sum(1 for e in cloud_effects if e.get("is_user_custom"))
+
         diagnostics: dict[str, Any] = {
             "endpoints_probed": probed_status,
             "ok_endpoints": ok_endpoints,
@@ -1737,13 +1804,21 @@ class TwinklyCloudClient:
             "found_packs": len(cloud_packs),
             "found_tags": len(cloud_tags),
             "found_scenes": len(cloud_scenes),
+            "with_gif_preview": with_gif_preview,
+            "with_any_preview": with_any_preview,
+            "user_custom_count": user_custom_count,
+            "categories_found": categories_found,
+            "types_found": types_found,
         }
         if verbose_log:
             _LOGGER.warning(
-                "Twinkly Cloud catalog discovery: auth_ok=%s ok_endpoints=%s effects=%d packs=%d tags=%d scenes=%d",
+                "Twinkly Cloud catalog discovery: auth_ok=%s ok_endpoints=%s effects=%d gif=%d any_preview=%d custom=%d packs=%d tags=%d scenes=%d",
                 auth_ok,
                 list(ok_endpoints.keys()),
                 len(cloud_effects),
+                with_gif_preview,
+                with_any_preview,
+                user_custom_count,
                 len(cloud_packs),
                 len(cloud_tags),
                 len(cloud_scenes),
