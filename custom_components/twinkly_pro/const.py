@@ -6,7 +6,7 @@ from typing import Final
 
 DOMAIN: Final = "twinkly_pro"
 NAME: Final = "Twinkly Pro"
-VERSION: Final = "0.6.2"
+VERSION: Final = "0.7.0"
 
 # Configuration keys
 CONF_DEVICES: Final = "devices"
@@ -125,6 +125,27 @@ BUILTIN_EFFECT_PRESETS: Final[dict[str, str]] = {
     "music_psychedelica": "Music: Psychedelica",
     "music_red_vertigo": "Music: Red Vertigo",
     "music_dancing_bands": "Music: Dancing Bands",
+    # 20 Video-observed Twinkly FX shaders (total: 56 distinct procedural shaders)
+    "waves": "Ocean Waves",
+    "up_down": "UpDown Flow",
+    "horizontal_flag": "Horizontal Flag",
+    "vertical_flag": "Vertical Flag",
+    "eclipse": "Solar Eclipse",
+    "tartan": "Scottish Tartan",
+    "pulse": "Soft Pulse",
+    "shooting_star": "Shooting Star",
+    "sliding_doors": "Sliding Doors",
+    "twister": "Color Twister",
+    "heart_mirror": "Heart Mirror",
+    "lightnings": "Storm Lightnings",
+    "kaleido_spin": "Kaleido Spin",
+    "comet": "Comet Trail",
+    "pinwheel": "Rainbow Pinwheel",
+    "cyclone": "Neon Cyclone",
+    "hypnosis": "Hypnosis Rings",
+    "checkered_flag": "Checkered Flag",
+    "scanner": "Laser Scanner",
+    "fine_sparkles": "Fine Point Sparkles",
 }
 
 MUSIC_PRESET_KEYS: Final[tuple[str, ...]] = (

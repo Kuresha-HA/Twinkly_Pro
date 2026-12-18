@@ -1115,11 +1115,11 @@ def test_three_fit_modes_and_contain_air_borders() -> None:
     assert len(uid) == 36
 
 
-def test_all_36_presets_compile_cleanly() -> None:
-    """Verify every single preset in KNOWN_PRESETS (36 total) compiles without errors."""
+def test_all_56_presets_compile_cleanly() -> None:
+    """Verify every single preset in KNOWN_PRESETS (56 total) compiles without errors."""
     from custom_components.twinkly_pro.twinkly_client import KNOWN_PRESETS
 
-    assert len(KNOWN_PRESETS) == 36
+    assert len(KNOWN_PRESETS) == 56
     coords = DeviceLayout.create_default_tree_coordinates(32)
     for preset in sorted(KNOWN_PRESETS):
         raw, frames, uid = compile_procedural_movie(
@@ -1177,15 +1177,39 @@ def test_movie_cache_persistence_all_modes_and_lru(tmp_path: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_cloud_effects_catalog_sync_and_packs() -> None:
-    """Verify TwinklyCloudClient.fetch_cloud_effects_catalog() normalizes cloud responses."""
+    """Verify TwinklyCloudClient.fetch_cloud_effects_catalog() deep probe, dynamic routes & diagnostics."""
     from custom_components.twinkly_pro.twinkly_client import (
         ALL_GALLERY_TAGS,
         CURATED_EFFECT_PACKS,
+        KNOWN_PRESETS,
     )
 
-    assert len(CURATED_EFFECT_PACKS) >= 8
-    assert len(CURATED_GALLERY_TEMPLATES) >= 35
+    assert len(CURATED_EFFECT_PACKS) >= 10
+    assert len(CURATED_GALLERY_TEMPLATES) >= 80
     assert len(ALL_GALLERY_TAGS) >= 15
+    for tpl in CURATED_GALLERY_TEMPLATES:
+        assert tpl["preset"] in KNOWN_PRESETS
+        assert tpl["render_style"] in ("hd_shader", "pixel_matrix", "fine_particles")
+
+    async def handle_users_me(request: web.Request) -> web.Response:
+        return web.json_response({"id": "user42", "name": "Owner"})
+
+    async def handle_objects(request: web.Request) -> web.Response:
+        return web.json_response([{"id": "obj7", "name": "Living Room"}])
+
+    async def handle_object_effects(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "effects": [
+                    {
+                        "id": "dyn99",
+                        "name": "Custom Ukraine Loop",
+                        "tags": ["Celebration"],
+                        "video_url": "https://cdn.example.com/ukraine.mp4",
+                    }
+                ]
+            }
+        )
 
     async def handle_effects(request: web.Request) -> web.Response:
         return web.json_response(
@@ -1207,18 +1231,12 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
             {"packs": [{"id": "p1", "name": "Holiday Bundle", "effect_ids": ["abc123"]}]}
         )
 
-    async def handle_404(request: web.Request) -> web.Response:
-        return web.Response(status=404)
-
     app = web.Application()
+    app.router.add_get("/v2/users/me", handle_users_me)
+    app.router.add_get("/v2/objects", handle_objects)
+    app.router.add_get("/v2/objects/obj7/effects", handle_object_effects)
     app.router.add_get("/v2/effects", handle_effects)
     app.router.add_get("/v2/effects/packs", handle_packs)
-    app.router.add_get("/v2/packs", handle_404)
-    app.router.add_get("/v2/movies", handle_404)
-    app.router.add_get("/v2/users/me/effects", handle_404)
-    app.router.add_get("/v2/users/me/movies", handle_404)
-    app.router.add_get("/v2/scenes", handle_404)
-    app.router.add_get("/v2/objects", handle_404)
 
     runner = web.AppRunner(app)
     await runner.setup()
@@ -1231,14 +1249,19 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
     cloud_mod.TWINKLY_CLOUD_BASE = f"http://127.0.0.1:{port}/v2"
     try:
         cloud = TwinklyCloudClient()
-        cloud.set_token("fake-bearer-token")
-        res = await cloud.fetch_cloud_effects_catalog()
+        secret_tok = "fake-bearer-secret-token"
+        cloud.set_token(secret_tok)
+        res = await cloud.fetch_cloud_effects_catalog(verbose_log=True)
         assert res["authenticated"] is True
-        assert len(res["cloud_effects"]) == 1
-        assert res["cloud_effects"][0]["id"] == "cloud_abc123"
-        assert res["cloud_effects"][0]["preset"] == "snow"
+        ids = {e["id"] for e in res["cloud_effects"]}
+        assert "cloud_abc123" in ids
+        assert "cloud_dyn99" in ids
+        dyn = next(e for e in res["cloud_effects"] if e["id"] == "cloud_dyn99")
+        assert dyn["video_url"] == "https://cdn.example.com/ukraine.mp4"
+        assert dyn["preset"] == "horizontal_flag"
         assert len(res["cloud_packs"]) == 1
-        assert res["cloud_packs"][0]["id"] == "cloud_pack_p1"
+        assert "/v2/objects/obj7/effects" in res["diagnostics"]["ok_endpoints"]
+        assert secret_tok not in str(res["diagnostics"])
         await cloud.close()
     finally:
         cloud_mod.TWINKLY_CLOUD_BASE = old_base

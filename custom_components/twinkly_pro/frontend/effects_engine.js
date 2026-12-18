@@ -1,6 +1,9 @@
 /**
- * Twinkly Studio Pro — Shared 2D/3D Effect Shader Engine & 3-Mode Coordinate Mapper
- * Mirrors Python twinkly_client/movie_encoder.py for accurate live previews & tiles.
+ * Twinkly Studio Pro v0.7.0 — Adaptive-Resolution HD Effect Shader Engine (56 Shaders)
+ * Mirrors Python twinkly_client/movie_encoder.py with 3 mobile-app render styles:
+ *   - "hd_shader": silky-smooth high-res ImageData (96x96 tiles / 192x192 preview)
+ *   - "pixel_matrix": crisp glowing LED matrix squares (160x160 / 256x256, logical 16x16 or 20x20)
+ *   - "fine_particles": ultra-fine pinpoint sparkles on deep night background (160x160 / 256x256)
  */
 
 export const FIT_MODE_LABELS = {
@@ -15,37 +18,54 @@ export const FIT_MODE_SHORT = {
   stretch: "Растянуть",
 };
 
+export const EFFECT_RENDER_STYLES = ["hd_shader", "pixel_matrix", "fine_particles"];
+
+export const PIXEL_ART_PRESETS = new Set([
+  "pixel_heart",
+  "pixel_arcade",
+  "halloween_pumpkin",
+  "snake",
+  "candy_cane",
+  "diagonal_stripes",
+  "tartan",
+  "checkered_flag",
+  "christmas_tree",
+  "matrix_rain",
+  "neon_grid",
+  "equalizer_bars",
+]);
+
+export const FINE_PARTICLE_PRESETS = new Set([
+  "fine_sparkles",
+  "snow",
+  "bright_twinkle",
+  "sparkle_twinkle",
+  "shooting_star",
+  "confetti_party",
+]);
+
+export function isPixelArtPreset(preset) {
+  return PIXEL_ART_PRESETS.has(String(preset || ""));
+}
+
+export function resolveRenderStyle(preset, explicitStyle = "") {
+  if (explicitStyle && EFFECT_RENDER_STYLES.includes(explicitStyle)) return explicitStyle;
+  if (PIXEL_ART_PRESETS.has(preset)) return "pixel_matrix";
+  if (FINE_PARTICLE_PRESETS.has(preset)) return "fine_particles";
+  return "hd_shader";
+}
+
 const HEART_BITMAP = [
-  "00000000",
-  "01100110",
-  "11111111",
-  "11211111",
-  "11111111",
-  "01111110",
-  "00111100",
-  "00011000",
+  "00000000", "01100110", "11111111", "11211111",
+  "11111111", "01111110", "00111100", "00011000",
 ];
-
 const ARCADE_BITMAP = [
-  "00100100",
-  "00011000",
-  "01111110",
-  "11211211",
-  "11111111",
-  "10111101",
-  "10100101",
-  "00011000",
+  "00100100", "00011000", "01111110", "11211211",
+  "11111111", "10111101", "10100101", "00011000",
 ];
-
 const PUMPKIN_BITMAP = [
-  "00022000",
-  "00020000",
-  "01111110",
-  "11211211",
-  "11111111",
-  "12122121",
-  "01111110",
-  "00111100",
+  "00022000", "00020000", "01111110", "11211211",
+  "11111111", "12122121", "01111110", "00111100",
 ];
 
 export function hexToRgb(hex, fallback = [255, 0, 127]) {
@@ -54,9 +74,7 @@ export function hexToRgb(hex, fallback = [255, 0, 127]) {
     const r = parseInt(clean.slice(0, 2), 16);
     const g = parseInt(clean.slice(2, 4), 16);
     const b = parseInt(clean.slice(4, 6), 16);
-    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
-      return [r, g, b];
-    }
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
   }
   return fallback;
 }
@@ -97,10 +115,6 @@ function sampleBitmap(bmp, nx, ny) {
   return Number(bmp[gy][gx]) || 0;
 }
 
-/**
- * Compute bounding box and map each LED coordinate into effect space `(u, v, w, inBounds)`.
- * Matches Python `map_coordinates()` for `"cover"`, `"contain"`, and `"stretch"`.
- */
 export function mapNormalizedCoords(rawCoords, fitMode = "stretch") {
   if (!rawCoords || !rawCoords.length) return [];
   let minX = Infinity, maxX = -Infinity;
@@ -129,17 +143,14 @@ export function mapNormalizedCoords(rawCoords, fitMode = "stretch") {
       inBounds: true,
     }));
   }
-
   if (fitMode === "contain") {
     const s = spanX > 1e-6 && spanY > 1e-6 ? Math.min(spanX, spanY) : Math.max(spanX, spanY) || 1;
     return rawCoords.map((c) => {
       const u = 0.5 + (c.x - midX) / s;
       const v = 0.5 + (c.y - midY) / s;
-      const w = (c.z - minZ) / spanZ;
-      return { u, v, w, inBounds: u >= 0 && u <= 1 && v >= 0 && v <= 1 };
+      return { u, v, w: (c.z - minZ) / spanZ, inBounds: u >= 0 && u <= 1 && v >= 0 && v <= 1 };
     });
   }
-
   const sx = spanX || 1;
   const sy = spanY || 1;
   return rawCoords.map((c) => ({
@@ -164,12 +175,10 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
   switch (preset) {
     case "rainbow_wave":
       return hsvToRgb(nx * 0.6 * scale + ny * 0.8 * scale + nz * 0.3 - t, 0.92, 1.0);
-
     case "gradient_flow": {
       const w = 0.5 + 0.5 * Math.sin((ny * 3.5 * scale + nx * 1.5 * scale - t) * tau);
       return w < 0.5 ? lerp(c1, c2, w * 2) : lerp(c2, c3, (w - 0.5) * 2);
     }
-
     case "plasma_2d": {
       const v1 = Math.sin((nx * 4 * scale + t) * tau);
       const v2 = Math.sin((ny * 4 * scale - t * 0.8) * tau);
@@ -177,7 +186,6 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       const p = (v1 + v2 + v3) / 6 + 0.5;
       return hsvToRgb(p * 0.75 + t * 0.2, 0.9, 1.0);
     }
-
     case "sparkle_twinkle": {
       const seed = ((idx * 2654435761) >>> 0) / 0xffffffff;
       const lw = Math.sin((t * 1.5 + seed) * tau);
@@ -186,13 +194,11 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       const f = 0.22 + 0.78 * sp;
       return [Math.round(base[0] * f), Math.round(base[1] * f), Math.round(base[2] * f)];
     }
-
     case "fire_flame": {
       const flick = 0.5 + 0.5 * Math.sin((nx * 6 + ny * 3 - t * 3 + (idx % 7) * 0.4) * tau);
       const heat = Math.max(0, Math.min(1, 1 - ny * 0.85 + (flick - 0.5) * 0.35));
       return hsvToRgb(heat * 0.12, 1 - Math.max(0, (heat - 0.85) * 3), Math.min(1, heat * 1.25));
     }
-
     case "equalizer_bars": {
       const band = Math.floor(nx * 7.99);
       const freq = 1 + (band % 4) * 0.5;
@@ -201,7 +207,6 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       if (Math.abs(ny - barH) < 0.06) return [255, 255, 255];
       return [12, 14, 28];
     }
-
     case "matrix_rain": {
       const col = Math.floor(nx * 12);
       const offset = ((col * 1597334677) & 0xffff) / 0xffff;
@@ -213,14 +218,12 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       }
       return [4, 18, 8];
     }
-
     case "aurora_borealis": {
       const curtain = Math.sin((nx * 2.5 * scale + nz * 1.5 + t * 0.7) * tau);
       const center = 0.5 + 0.25 * curtain;
       const glow = Math.max(0.08, 1 - Math.abs(ny - center) * 2.5);
       return hsvToRgb(0.38 + ny * 0.28 + 0.08 * curtain, 0.88, glow);
     }
-
     case "snow": {
       const col = Math.floor(nx * 14 * scale);
       const seed = (((col * 73856093) ^ (Math.floor(ny * 20) * 19349663)) & 0xffff) / 0xffff;
@@ -233,7 +236,6 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       }
       return [6, 12, 28];
     }
-
     case "snake": {
       const row = Math.floor(ny * 10 * scale);
       const dir = row % 2 === 0 ? 1 : -1;
@@ -245,26 +247,22 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       }
       return [8, 8, 16];
     }
-
     case "bright_twinkle": {
       const seed = ((idx * 2246822519) >>> 0) / 0xffffffff;
       const pulse = Math.pow(Math.max(0, Math.sin((t * 2.2 + seed * 5) * tau)), 4);
       const col = idx % 3 === 0 ? c1 : idx % 3 === 1 ? [255, 250, 230] : c2;
       return lerp([10, 10, 18], col, pulse);
     }
-
     case "candy_cane": {
       const stripe = (((nx * 3 * scale + ny * 3 * scale - t * 0.9) % 1) + 1) % 1;
       if (stripe < 0.45) return [235, 20, 30];
       if (stripe < 0.5 || stripe > 0.95) return [190, 160, 160];
       return [255, 245, 240];
     }
-
     case "diagonal_stripes": {
       const pos = ((((nx + ny) * 3.5 * scale - t * 0.8) % 1) + 1) % 1;
       return pos < 0.33 ? c1 : pos < 0.66 ? c2 : c3;
     }
-
     case "frozen_ice": {
       const w1 = 0.5 + 0.5 * Math.sin((nx * 3 * scale + ny * 2 + t * 0.5) * tau);
       const w2 = 0.5 + 0.5 * Math.cos((nx * 2 - ny * 4 * scale - t * 0.7) * tau);
@@ -273,12 +271,10 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       const base = lerp([8, 35, 110], [70, 210, 255], (w1 + w2) * 0.5);
       return lerp(base, [255, 255, 255], sp);
     }
-
     case "glacier_waves": {
       const w = 0.5 + 0.5 * Math.sin((ny * 2.8 * scale + 0.4 * Math.sin(nx * 5 + t) - t * 0.6) * tau);
       return w < 0.5 ? lerp([5, 22, 65], [0, 145, 220], w * 2) : lerp([0, 145, 220], [200, 248, 255], (w - 0.5) * 2);
     }
-
     case "christmas_tree": {
       const seed = ((idx * 2654435761) & 0xffff) / 0xffff;
       if (ny > 0.9) return [255, 215, 70];
@@ -290,7 +286,6 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       const shade = 0.45 + 0.55 * (1 - ny * 0.4);
       return [Math.round(10 * shade), Math.round(150 * shade), Math.round(35 * shade)];
     }
-
     case "advent_candles": {
       const candles = [0.15, 0.38, 0.62, 0.85];
       let best = 0;
@@ -301,15 +296,13 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
         if (ny < 0.55 && dx < 0.07) best = Math.max(best, 0.45);
         else if (ny >= 0.55 && ny <= 0.88) {
           const dy = (ny - 0.68) / (0.14 + flick * 0.05);
-          const fl = Math.max(0, 1 - Math.hypot(dx / 0.055, dy));
-          best = Math.max(best, fl);
+          best = Math.max(best, Math.max(0, 1 - Math.hypot(dx / 0.055, dy)));
         }
       });
       if (best > 0.7) return [255, 235, 160];
       if (best > 0.3) return [255, Math.round(145 * best), 20];
       return [18, 6, 4];
     }
-
     case "fireworks": {
       let br = 0, bg = 0, bb = 0;
       for (let bi = 0; bi < 3; bi++) {
@@ -317,30 +310,24 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
         const cx = 0.2 + bi * 0.3;
         const cy = 0.3 + (0.45 * ((bi * 7 + 3) % 5)) / 4;
         if (lt < 0.25) {
-          const ry = (lt / 0.25) * cy;
-          if (Math.hypot(nx - cx, ny - ry) < 0.07) br = bg = bb = 255;
+          if (Math.hypot(nx - cx, ny - (lt / 0.25) * cy) < 0.05) br = bg = bb = 255;
         } else {
           const prog = (lt - 0.25) / 0.75;
           const d = Math.abs(Math.hypot(nx - cx, ny - cy) - prog * 0.42);
-          if (d < 0.07) {
-            const fade = (1 - prog) * (1 - d / 0.07);
+          if (d < 0.065) {
+            const fade = (1 - prog) * (1 - d / 0.065);
             const [r, g, b] = hsvToRgb(bi * 0.31 + t * 0.2, 0.95, fade);
-            br = Math.max(br, r);
-            bg = Math.max(bg, g);
-            bb = Math.max(bb, b);
+            br = Math.max(br, r); bg = Math.max(bg, g); bb = Math.max(bb, b);
           }
         }
       }
       return [br, bg, bb];
     }
-
     case "confetti_party": {
       const seed = ((idx * 2654435761) & 0xffff) / 0xffff;
       const pop = Math.max(0, Math.sin((t * 2.4 + seed * 12) * tau));
-      if (pop > 0.55) return hsvToRgb(seed * 3 + t * 0.3, 0.92, (pop - 0.55) / 0.45);
-      return [14, 10, 26];
+      return pop > 0.55 ? hsvToRgb(seed * 3 + t * 0.3, 0.92, (pop - 0.55) / 0.45) : [14, 10, 26];
     }
-
     case "halloween_pumpkin": {
       const v = sampleBitmap(PUMPKIN_BITMAP, nx, ny);
       const flick = 0.75 + 0.25 * Math.sin((t * 3.2 + nx * 2) * tau);
@@ -348,7 +335,6 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       if (v === 1) return [Math.round(255 * flick), Math.round(90 * flick), 8];
       return [24, 6, 40];
     }
-
     case "ghost_wisp": {
       const gx = 0.5 + 0.32 * Math.sin(t * tau);
       const gy = 0.5 + 0.25 * Math.sin(t * 2 * tau);
@@ -356,29 +342,20 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       const g2 = Math.max(0, 1 - Math.hypot(nx - (1 - gx), ny - (1 - gy)) * 3.2);
       return lerp([18, 6, 36], [160, 255, 220], Math.max(g1, g2));
     }
-
     case "ocean_caustics": {
-      const v =
-        (Math.sin((nx * 3.5 * scale + t) * tau) +
-          Math.sin((ny * 3.5 * scale - t * 0.7) * tau) +
-          Math.sin(((nx - ny) * 2.5 * scale + t * 0.5) * tau)) /
-        3;
+      const v = (Math.sin((nx * 3.5 * scale + t) * tau) + Math.sin((ny * 3.5 * scale - t * 0.7) * tau) + Math.sin(((nx - ny) * 2.5 * scale + t * 0.5) * tau)) / 3;
       return lerp([0, 35, 95], [90, 245, 255], Math.pow(Math.max(0, v), 1.5));
     }
-
     case "lava_lamp": {
       const b1 = 0.09 / (Math.hypot(nx - (0.35 + 0.2 * Math.sin(t * tau)), ny - (0.5 + 0.35 * Math.cos(t * tau))) + 0.08);
       const b2 = 0.09 / (Math.hypot(nx - (0.65 + 0.2 * Math.cos(t * 0.7 * tau)), ny - (0.5 + 0.35 * Math.sin(t * 0.9 * tau))) + 0.08);
       return lerp(c3, c1, Math.max(0, Math.min(1, (b1 + b2 - 0.9) * 1.4)));
     }
-
     case "neon_grid": {
       const gx = Math.abs((((nx * 6 * scale + t * 0.4) % 1) + 1) % 1 - 0.5);
       const gy = Math.abs((((ny * 6 * scale - t * 0.6) % 1) + 1) % 1 - 0.5);
-      if (gx < 0.09 || gy < 0.09) return lerp(c1, c2, ny);
-      return [10, 6, 26];
+      return gx < 0.09 || gy < 0.09 ? lerp(c1, c2, ny) : [10, 6, 26];
     }
-
     case "pixel_heart": {
       const v = sampleBitmap(HEART_BITMAP, nx, ny);
       const beat = 0.72 + 0.28 * Math.max(0, Math.sin(t * 2 * tau));
@@ -386,33 +363,21 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       if (v === 1) return [Math.round(c1[0] * beat), Math.round(c1[1] * beat), Math.round(c1[2] * beat)];
       return [14, 4, 20];
     }
-
     case "pixel_arcade": {
       const v = sampleBitmap(ARCADE_BITMAP, nx, ny);
       if (v === 2) return [255, 255, 60];
-      if (v === 1) return hsvToRgb(t * 0.5 + ny * 0.3, 0.95, 1.0);
-      return [6, 8, 22];
+      return v === 1 ? hsvToRgb(t * 0.5 + ny * 0.3, 0.95, 1.0) : [6, 8, 22];
     }
-
     case "helix_3d": {
       const ang = ny * 3 * scale * tau + t * tau;
       const g1 = Math.max(0, 1 - Math.abs(nx - (0.5 + 0.36 * Math.sin(ang))) * 7);
       const g2 = Math.max(0, 1 - Math.abs(nx - (0.5 + 0.36 * Math.sin(ang + Math.PI))) * 7);
-      return [
-        Math.min(255, Math.round(c1[0] * g1 + c2[0] * g2)),
-        Math.min(255, Math.round(c1[1] * g1 + c2[1] * g2)),
-        Math.min(255, Math.round(c1[2] * g1 + c2[2] * g2)),
-      ];
+      return [Math.min(255, Math.round(c1[0] * g1 + c2[0] * g2)), Math.min(255, Math.round(c1[1] * g1 + c2[1] * g2)), Math.min(255, Math.round(c1[2] * g1 + c2[2] * g2))];
     }
-
     case "vortex_3d": {
-      const dx = nx - 0.5;
-      const dy = ny - 0.5;
-      const dist = Math.hypot(dx, dy);
-      const ang = Math.atan2(dy, dx) / tau;
-      return hsvToRgb(ang + dist * 2.2 * scale - t, 0.95, 0.35 + 0.65 * (0.5 + 0.5 * Math.sin((dist * 6 - t * 2) * tau)));
+      const dx = nx - 0.5, dy = ny - 0.5, dist = Math.hypot(dx, dy);
+      return hsvToRgb(Math.atan2(dy, dx) / tau + dist * 2.2 * scale - t, 0.95, 0.35 + 0.65 * (0.5 + 0.5 * Math.sin((dist * 6 - t * 2) * tau)));
     }
-
     case "anniversary_gold": {
       const seed = ((idx * 2654435761) & 0xffff) / 0xffff;
       const sh = 0.5 + 0.5 * Math.sin((t * 1.4 + ny * 2 + seed * 4) * tau);
@@ -425,123 +390,323 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       const beat = Math.pow(Math.max(0, Math.sin(t * 2 * tau)), 2);
       return hsvToRgb(Math.floor(t * 2) * 0.19 + ny * 0.12, 0.95, 0.18 + 0.82 * beat);
     }
-
     case "music_vu_center": {
       const amp = 0.18 + 0.78 * (0.5 + 0.5 * Math.sin(t * 2.6 * tau)) * (0.65 + 0.35 * Math.cos(t * 1.1 * tau));
       const dist = Math.abs(nx - 0.5) * 2;
-      if (dist <= amp) return hsvToRgb(0.35 - dist * 0.35, 0.95, 1.0);
-      return [8, 10, 22];
+      return dist <= amp ? hsvToRgb(0.35 - dist * 0.35, 0.95, 1.0) : [8, 10, 22];
     }
-
     case "music_frequency_waves": {
       const w1 = 0.5 + 0.35 * Math.sin((nx * 3 * scale + t * 2) * tau);
       const w2 = 0.5 + 0.25 * Math.sin((nx * 5 * scale - t * 2.8) * tau);
       const d1 = Math.max(0, 1 - Math.abs(ny - w1) * 6.5);
       const d2 = Math.max(0, 1 - Math.abs(ny - w2) * 6.5);
-      return [
-        Math.min(255, Math.round(c2[0] * d1 + c1[0] * d2)),
-        Math.min(255, Math.round(c2[1] * d1 + c1[1] * d2)),
-        Math.min(255, Math.round(c2[2] * d1 + c1[2] * d2)),
-      ];
+      return [Math.min(255, Math.round(c2[0] * d1 + c1[0] * d2)), Math.min(255, Math.round(c2[1] * d1 + c1[1] * d2)), Math.min(255, Math.round(c2[2] * d1 + c1[2] * d2))];
     }
-
     case "music_bass_ripples": {
       const dist = Math.hypot(nx - 0.5, ny - 0.5) * 2;
-      const ring = 0.5 + 0.5 * Math.sin((dist * 3.2 * scale - t * 2.4) * tau);
-      return hsvToRgb(dist * 0.4 + t * 0.5, 0.94, Math.pow(ring, 1.8));
+      return hsvToRgb(dist * 0.4 + t * 0.5, 0.94, Math.pow(0.5 + 0.5 * Math.sin((dist * 3.2 * scale - t * 2.4) * tau), 1.8));
     }
-
     case "music_psychedelica": {
       const v = Math.sin((nx * 5 * scale + t * 1.8) * tau) * Math.cos((ny * 5 * scale - t * 1.4) * tau);
       return hsvToRgb(v * 0.5 + 0.5 + t * 0.7, 1.0, 0.35 + 0.65 * Math.abs(v));
     }
-
     case "music_red_vertigo": {
       const spin = (nx - 0.5) * Math.cos(t * tau) + (ny - 0.5) * Math.sin(t * tau);
       const st = 0.5 + 0.5 * Math.sin((spin * 10 * scale - t * 2) * tau);
-      if (st > 0.55) return [255, 18, 28];
-      return [Math.round(240 * st), Math.round(240 * st), Math.round(245 * st)];
+      return st > 0.55 ? [255, 18, 28] : [Math.round(240 * st), Math.round(240 * st), Math.round(245 * st)];
     }
-
     case "music_dancing_bands": {
       const band = Math.floor(ny * 6);
       const shift = 0.3 * Math.sin((t * (1.2 + band * 0.2) + band * 0.6) * tau);
-      const wave = 0.5 + 0.5 * Math.sin(((nx + shift) * 2.5 * scale) * tau);
-      return hsvToRgb(band * 0.16 + t * 0.35, 0.92, Math.pow(wave, 1.6));
+      return hsvToRgb(band * 0.16 + t * 0.35, 0.92, Math.pow(0.5 + 0.5 * Math.sin(((nx + shift) * 2.5 * scale) * tau), 1.6));
     }
 
+    // 20 Video-observed Twinkly FX shaders
+    case "waves": {
+      const w1 = 0.5 + 0.22 * Math.sin((nx * 2 * scale + t) * tau);
+      const w2 = 0.5 + 0.22 * Math.sin((nx * 3 * scale - t * 1.3 + 0.4) * tau);
+      const u = Math.max(0, Math.min(1, (ny - w1 + 0.5) * 0.7 + (ny - w2 + 0.5) * 0.3));
+      return u < 0.5 ? lerp(c3, c1, u * 2) : lerp(c1, c2, (u - 0.5) * 2);
+    }
+    case "up_down": {
+      const pos = (((ny + (0.5 + 0.5 * Math.sin(t * tau))) % 1) + 1) % 1;
+      return pos < 0.5 ? lerp(c1, c2, pos * 2) : lerp(c2, c3, (pos - 0.5) * 2);
+    }
+    case "horizontal_flag": {
+      const ripple = 0.85 + 0.15 * Math.sin((nx * 3 * scale - t * 1.5) * tau);
+      const nyr = Math.max(0, Math.min(0.999, ny + 0.04 * Math.sin((nx * 3 * scale - t * 1.5) * tau)));
+      const b = nyr > 0.66 ? c1 : nyr > 0.33 ? c2 : c3;
+      return [Math.round(b[0] * ripple), Math.round(b[1] * ripple), Math.round(b[2] * ripple)];
+    }
+    case "vertical_flag": {
+      const ripple = 0.85 + 0.15 * Math.sin((ny * 3 * scale - t * 1.5) * tau);
+      const nxr = Math.max(0, Math.min(0.999, nx + 0.04 * Math.sin((ny * 3 * scale - t * 1.5) * tau)));
+      const b = nxr < 0.33 ? c1 : nxr < 0.66 ? c2 : c3;
+      return [Math.round(b[0] * ripple), Math.round(b[1] * ripple), Math.round(b[2] * ripple)];
+    }
+    case "eclipse": {
+      const dist = Math.hypot(nx - 0.5, ny - 0.5);
+      const ringR = 0.28 + 0.05 * Math.sin(t * tau);
+      if (dist < ringR - 0.04) return [Math.round(c3[0] * 0.25), Math.round(c3[1] * 0.25), Math.round(c3[2] * 0.25)];
+      const corona = Math.max(0, 1 - Math.abs(dist - ringR) * 4.5);
+      const flare = 0.75 + 0.25 * Math.sin((Math.atan2(ny - 0.5, nx - 0.5) / tau * 6 + t * 2) * tau);
+      const col = lerp(c2, c1, Math.max(0, Math.min(1, (dist - ringR) * 3)));
+      const k = corona * flare;
+      return [Math.round(col[0] * k), Math.round(col[1] * k), Math.round(col[2] * k)];
+    }
+    case "tartan": {
+      const gx = (((nx * 4 * scale - t * 0.25) % 1) + 1) % 1;
+      const gy = (((ny * 4 * scale + t * 0.25) % 1) + 1) % 1;
+      const vx = gx < 0.22 ? 1 : gx < 0.5 ? 0.5 : 0;
+      const vy = gy < 0.22 ? 1 : gy < 0.5 ? 0.5 : 0;
+      if (Math.abs(gx - 0.75) < 0.05 || Math.abs(gy - 0.75) < 0.05) return c3;
+      if (vx + vy >= 1.5) return c1;
+      if (vx + vy >= 0.8) return lerp(c1, c2, 0.5);
+      return [Math.round(c2[0] * 0.45), Math.round(c2[1] * 0.45), Math.round(c2[2] * 0.45)];
+    }
+    case "pulse": {
+      const breath = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(t * tau));
+      const col = lerp(c1, c2, 0.5 + 0.5 * Math.sin((nx + ny + t * 0.5) * tau));
+      return [Math.round(col[0] * breath), Math.round(col[1] * breath), Math.round(col[2] * breath)];
+    }
+    case "shooting_star": {
+      let br = 0, bg = 0, bb = 0;
+      for (let si = 0; si < 3; si++) {
+        const prog = ((t * (0.9 + si * 0.25) + si * 0.37) % 1.4 + 1.4) % 1.4;
+        const sx = prog - 0.1, sy = 0.9 - prog * 0.65 - si * 0.18;
+        const dx = nx - sx, dy = ny - sy;
+        const along = dx * 0.8 - dy * 0.6;
+        const perp = Math.abs(dx * 0.6 + dy * 0.8);
+        if (along >= -0.35 && along <= 0.05 && perp < 0.045) {
+          const k = (1 - Math.max(0, -along) / 0.35) * (1 - perp / 0.045);
+          const col = si % 2 === 0 ? c1 : c2;
+          br = Math.max(br, Math.round((along > -0.04 ? 255 : col[0]) * k));
+          bg = Math.max(bg, Math.round((along > -0.04 ? 255 : col[1]) * k));
+          bb = Math.max(bb, Math.round((along > -0.04 ? 255 : col[2]) * k));
+        }
+      }
+      return [Math.min(255, br + 6), Math.min(255, bg + 8), Math.min(255, bb + 20)];
+    }
+    case "sliding_doors": {
+      const openW = 0.45 * (0.5 + 0.5 * Math.sin(t * tau));
+      const dc = Math.abs(nx - 0.5);
+      if (dc < openW) return lerp(c2, c1, Math.max(0, 1 - dc / Math.max(0.01, openW)));
+      if (Math.abs(dc - openW) < 0.045) return [255, 255, 255];
+      return [Math.round(c3[0] * 0.35), Math.round(c3[1] * 0.35), Math.round(c3[2] * 0.35)];
+    }
+    case "twister": {
+      const dx = nx - 0.5, dy = ny - 0.5, dist = Math.hypot(dx, dy);
+      const band = (((Math.atan2(dy, dx) / tau * 3 + dist * 2.5 * scale - t * 1.4) % 1) + 1) % 1;
+      return band < 0.33 ? c1 : band < 0.66 ? c2 : c3;
+    }
+    case "heart_mirror": {
+      const beat = 1 + 0.14 * Math.max(0, Math.sin(t * 2 * tau));
+      const xs = ((nx - 0.5) * 2.6) / beat, ys = ((ny - 0.45) * 2.6) / beat;
+      const f = Math.pow(xs * xs + ys * ys - 1, 3) - xs * xs * ys * ys * ys;
+      if (f <= 0) return lerp(c1, c2, Math.max(0, Math.min(1, 1 + f * 0.8)));
+      return lerp(c3, c1, Math.max(0, 1 - f * 1.8) * 0.5);
+    }
+    case "lightnings": {
+      const slot = Math.floor(t * 4);
+      const phaseIn = (t * 4) % 1;
+      const flash = Math.max(0, 1 - phaseIn * 4);
+      const boltX = 0.2 + ((slot * 197) % 60) / 100;
+      const d = Math.abs(nx - (boltX + 0.08 * Math.sin((ny * 10 + slot * 1.7) * Math.PI)));
+      if (flash > 0.1 && d < 0.04) {
+        const k = flash * (1 - d / 0.04);
+        return [Math.round(235 * k), Math.round(245 * k), Math.round(255 * k)];
+      }
+      const sky = 0.15 + 0.45 * flash * Math.max(0, 1 - d * 2);
+      return [Math.min(255, Math.round(c3[0] * sky + 12)), Math.min(255, Math.round(c3[1] * sky + 8)), Math.min(255, Math.round(c3[2] * sky + 28))];
+    }
+    case "kaleido_spin": {
+      const dx = nx - 0.5, dy = ny - 0.5, dist = Math.hypot(dx, dy);
+      const sector = Math.PI / 3;
+      const fold = Math.abs((((Math.atan2(dy, dx) + t * tau) % sector) + sector) % sector - sector * 0.5);
+      const v = 0.5 + 0.5 * Math.sin((dist * 6 * scale - t * 2 + fold * 4) * tau);
+      return hsvToRgb(fold * 1.2 + dist * 0.8 + t * 0.4, 0.94, 0.25 + 0.75 * v);
+    }
+    case "comet": {
+      const ang = t * tau;
+      let best = 0;
+      for (let k = 0; k < 10; k++) {
+        const ka = ang - k * 0.14;
+        const d = Math.hypot(nx - (0.5 + 0.35 * Math.cos(ka)), ny - (0.5 + 0.35 * Math.sin(ka)));
+        const r = Math.max(0, 1 - d / (0.14 - k * 0.008)) * (1 - k / 10);
+        if (r > best) best = r;
+      }
+      return lerp(lerp(c3, c1, best), [255, 255, 255], best * best * best);
+    }
+    case "pinwheel": {
+      const blades = (((Math.atan2(ny - 0.5, nx - 0.5) / tau * 6 - t * 1.5) % 1) + 1) % 1;
+      return hsvToRgb(Math.floor(blades * 6) / 6 + t * 0.1, 0.94, Math.max(0.15, 0.55 + 0.45 * Math.sin(blades * tau)));
+    }
+    case "cyclone": {
+      const dx = nx - 0.5, dy = ny - 0.5, dist = Math.hypot(dx, dy);
+      const arm = 0.5 + 0.5 * Math.sin((Math.atan2(dy, dx) / tau * 2 + dist * 4.5 * scale - t * 2) * tau);
+      return hsvToRgb(dist * 0.6 + t * 0.35, 0.95, Math.pow(arm, 1.8) * Math.max(0, 1 - dist * 1.35) + 0.08);
+    }
+    case "hypnosis": {
+      const dist = Math.hypot(nx - 0.5, ny - 0.5) * 2;
+      const ring = Math.sin((dist * 5 * scale - t * 2.2) * tau);
+      return ring > 0 ? lerp(c1, c2, ring) : [Math.round(c3[0] * 0.2), Math.round(c3[1] * 0.2), Math.round(c3[2] * 0.2)];
+    }
+    case "checkered_flag": {
+      const cx = Math.floor((nx + 0.04 * Math.sin((ny * 3 + t) * tau)) * 6 * scale + t * 0.6);
+      const cy = Math.floor((ny + 0.04 * Math.cos((nx * 3 - t) * tau)) * 6 * scale);
+      return (cx + cy) % 2 === 0 ? c1 : c2;
+    }
+    case "scanner": {
+      const beam = Math.max(0, 1 - Math.abs(nx - (0.5 + 0.44 * Math.sin(t * 1.5 * tau))) * 5.5);
+      return [Math.min(255, Math.round(c1[0] * beam + c3[0] * 0.25)), Math.min(255, Math.round(c1[1] * beam + c3[1] * 0.25)), Math.min(255, Math.round(c1[2] * beam + c3[2] * 0.25))];
+    }
+    case "fine_sparkles": {
+      const seedA = ((idx * 2654435761) >>> 0) / 0xffffffff;
+      const seedB = ((idx * 1597334677) >>> 0) / 0xffffffff;
+      const tw = Math.sin((t * (1.2 + seedB * 1.8) + seedA * 10) * tau);
+      const sp = Math.pow(Math.max(0, (tw - 0.80) / 0.20), 2);
+      const col = idx % 3 === 0 ? c1 : idx % 3 === 1 ? c2 : c3;
+      return [Math.min(255, Math.round(col[0] * sp + 4)), Math.min(255, Math.round(col[1] * sp + 4)), Math.min(255, Math.round(col[2] * sp + 10))];
+    }
     default:
       return hsvToRgb(ny + t, 1.0, 1.0);
   }
 }
 
-export const PIXEL_ART_PRESETS = new Set([
-  "pixel_heart",
-  "pixel_arcade",
-  "halloween_pumpkin",
-  "snake",
-  "bright_twinkle",
-  "snow",
-  "equalizer_bars",
-  "matrix_rain",
-]);
-
-export function isPixelArtPreset(preset) {
-  return PIXEL_ART_PRESETS.has(String(preset || ""));
-}
-
 const _imgDataCache = new WeakMap();
 
-function _renderSeamlessSquare(canvas, preset, params, phase, res) {
+/**
+ * Adaptive-resolution HD canvas renderer mirroring Twinkly's mobile app:
+ * - "hd_shader": silky-smooth ImageData (96x96 tiles / 192x192 main preview)
+ * - "pixel_matrix": crisp glowing rounded LEDs on 16x16/20x20 grid (160px / 256px canvas)
+ * - "fine_particles": ultra-fine pinpoint sparkles with subtle bloom (160px / 256px canvas)
+ */
+export function renderEffectCanvas(canvas, preset, params, phase, renderStyle = "", isMainPreview = false) {
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
 
-  if (canvas.width !== res || canvas.height !== res) {
-    canvas.width = res;
-    canvas.height = res;
-    _imgDataCache.delete(canvas);
-  }
-  const desiredRender = isPixelArtPreset(preset) ? "pixelated" : "auto";
-  if (canvas.style.imageRendering !== desiredRender) {
-    canvas.style.imageRendering = desiredRender;
-  }
+  const style = resolveRenderStyle(preset, renderStyle);
 
-  let imgData = _imgDataCache.get(canvas);
-  if (!imgData || imgData.width !== res || imgData.height !== res) {
-    imgData = ctx.createImageData(res, res);
-    _imgDataCache.set(canvas, imgData);
-  }
-  const data = imgData.data;
-
-  let idx = 0;
-  let off = 0;
-  for (let gy = 0; gy < res; gy++) {
-    const ny = 1 - (gy + 0.5) / res;
-    for (let gx = 0; gx < res; gx++) {
-      const nx = (gx + 0.5) / res;
-      const [r, g, b] = computeEffectColor(preset, idx++, nx, ny, 0.5, true, phase, params);
-      data[off++] = r;
-      data[off++] = g;
-      data[off++] = b;
-      data[off++] = 255;
+  if (style === "hd_shader") {
+    const res = isMainPreview ? 160 : 88;
+    if (canvas.width !== res || canvas.height !== res) {
+      canvas.width = res;
+      canvas.height = res;
+      _imgDataCache.delete(canvas);
     }
+    canvas.style.imageRendering = "auto";
+    let imgData = _imgDataCache.get(canvas);
+    if (!imgData || imgData.width !== res) {
+      imgData = ctx.createImageData(res, res);
+      _imgDataCache.set(canvas, imgData);
+    }
+    const data = imgData.data;
+    let idx = 0, off = 0;
+    for (let gy = 0; gy < res; gy++) {
+      const ny = 1 - (gy + 0.5) / res;
+      for (let gx = 0; gx < res; gx++) {
+        const nx = (gx + 0.5) / res;
+        const [r, g, b] = computeEffectColor(preset, idx++, nx, ny, 0.5, true, phase, params);
+        data[off++] = r;
+        data[off++] = g;
+        data[off++] = b;
+        data[off++] = 255;
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return;
   }
-  ctx.putImageData(imgData, 0, 0);
+
+  const size = isMainPreview ? 256 : 160;
+  if (canvas.width !== size || canvas.height !== size) {
+    canvas.width = size;
+    canvas.height = size;
+  }
+  canvas.style.imageRendering = "auto";
+  ctx.fillStyle = "#06040e";
+  ctx.fillRect(0, 0, size, size);
+
+  if (style === "pixel_matrix") {
+    const grid = isMainPreview ? 20 : 16;
+    const cell = size / grid;
+    const inset = cell * 0.08;
+    const draw = cell - inset * 2;
+    let idx = 0;
+    for (let gy = 0; gy < grid; gy++) {
+      const ny = 1 - (gy + 0.5) / grid;
+      for (let gx = 0; gx < grid; gx++) {
+        const nx = (gx + 0.5) / grid;
+        const [r, g, b] = computeEffectColor(preset, idx++, nx, ny, 0.5, true, phase, params);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.fillRect(gx * cell + inset, gy * cell + inset, draw, draw);
+      }
+    }
+    return;
+  }
+
+  // "fine_particles": crisp ultra-fine pinpoint LED sparkles with gentle radial bloom
+  const count = isMainPreview ? 260 : 160;
+  const speed = Number(params?.speed) || 1.0;
+  const t = phase * speed;
+  const tau = Math.PI * 2;
+  const c1 = hexToRgb(params?.primary_color || "#fde68a");
+  const c2 = hexToRgb(params?.secondary_color || "#ffffff");
+  const c3 = hexToRgb(params?.tertiary_color || "#38bdf8");
+
+  for (let i = 0; i < count; i++) {
+    const sx = (((i * 2654435761) >>> 0) / 0xffffffff);
+    const syBase = (((i * 1597334677) >>> 0) / 0xffffffff);
+    const sPh = (((i * 2246822519) >>> 0) / 0xffffffff);
+    let sy = syBase;
+    if (preset === "snow") {
+      sy = (syBase + t * (0.28 + (i % 4) * 0.09)) % 1;
+    } else if (preset === "shooting_star") {
+      const diag = (t * 0.7 + sPh) % 1;
+      const rx = ((sx + diag) % 1) * size;
+      const ry = ((syBase + diag * 0.65) % 1) * size;
+      if (i % 20 === 0) {
+        ctx.strokeStyle = `rgba(${c1[0]},${c1[1]},${c1[2]},0.85)`;
+        ctx.lineWidth = isMainPreview ? 2 : 1.4;
+        ctx.beginPath();
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(rx - 18, ry - 11);
+        ctx.stroke();
+      }
+      sy = syBase;
+    }
+
+    const tw = Math.pow(Math.max(0, Math.sin((t * (1.1 + sPh * 1.4) + sPh * 8) * tau)), preset === "confetti_party" ? 2 : 3);
+    if (tw < 0.06) continue;
+    const col =
+      preset === "snow"
+        ? [225, 240, 255]
+        : preset === "confetti_party"
+        ? hsvToRgb(sPh * 3 + t * 0.25, 0.95, 1.0)
+        : i % 3 === 0
+        ? c1
+        : i % 3 === 1
+        ? c2
+        : c3;
+
+    const px = sx * size;
+    const py = sy * size;
+    const rad = (isMainPreview ? 2.4 : 1.8) * (0.55 + tw * 0.9);
+    const grad = ctx.createRadialGradient(px, py, 0, px, py, rad * 2.4);
+    grad.addColorStop(0, `rgba(255,255,255,${Math.min(1, tw * 0.95)})`);
+    grad.addColorStop(0.35, `rgba(${col[0]},${col[1]},${col[2]},${Math.min(1, tw * 0.9)})`);
+    grad.addColorStop(1, `rgba(${col[0]},${col[1]},${col[2]},0)`);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(px, py, rad * 2.4, 0, tau);
+    ctx.fill();
+  }
 }
 
-/**
- * Draw a seamless edge-to-edge animated 1:1 square gallery tile (no grid lines or gaps).
- */
-export function renderTileFrame(canvas, preset, params, phase, gridSize = 0) {
-  const res = gridSize || (isPixelArtPreset(preset) ? 16 : 32);
-  _renderSeamlessSquare(canvas, preset, params, phase, res);
+export function renderTileFrame(canvas, preset, params, phase, _gridSize = 0, renderStyle = "") {
+  renderEffectCanvas(canvas, preset, params, phase, renderStyle, false);
 }
 
-/**
- * Draw a high-resolution seamless 1:1 square preview matching the Twinkly mobile app.
- */
-export function renderSquarePreview(canvas, preset, params, phase) {
-  const res = isPixelArtPreset(preset) ? 32 : 64;
-  _renderSeamlessSquare(canvas, preset, params, phase, res);
+export function renderSquarePreview(canvas, preset, params, phase, renderStyle = "") {
+  renderEffectCanvas(canvas, preset, params, phase, renderStyle, true);
 }

@@ -60,6 +60,27 @@ KNOWN_PRESETS: frozenset[str] = frozenset(
         "music_psychedelica",
         "music_red_vertigo",
         "music_dancing_bands",
+        # 20 Video-observed Twinkly FX shaders (56 total)
+        "waves",
+        "up_down",
+        "horizontal_flag",
+        "vertical_flag",
+        "eclipse",
+        "tartan",
+        "pulse",
+        "shooting_star",
+        "sliding_doors",
+        "twister",
+        "heart_mirror",
+        "lightnings",
+        "kaleido_spin",
+        "comet",
+        "pinwheel",
+        "cyclone",
+        "hypnosis",
+        "checkered_flag",
+        "scanner",
+        "fine_sparkles",
     }
 )
 
@@ -753,6 +774,231 @@ def generate_effect_frame(
             wave = 0.5 + 0.5 * math.sin(((nx + shift) * 2.5 * scale) * tau)
             hue = (band * 0.16 + t * 0.35) % 1.0
             buf.extend(_hsv_to_rgb_bytes(hue, 0.92, wave**1.6, bytes_per_led))
+
+        # ---- 20 Video-observed Twinkly FX shaders ----
+        elif preset == "waves":
+            w1 = 0.5 + 0.22 * math.sin((nx * 2.0 * scale + t) * tau)
+            w2 = 0.5 + 0.22 * math.sin((nx * 3.0 * scale - t * 1.3 + 0.4) * tau)
+            u = max(0.0, min(1.0, (ny - w1 + 0.5) * 0.7 + (ny - w2 + 0.5) * 0.3))
+            if u < 0.5:
+                buf.extend(_lerp_color(tertiary_rgb, primary_rgb, u * 2.0, bytes_per_led))
+            else:
+                buf.extend(_lerp_color(primary_rgb, secondary_rgb, (u - 0.5) * 2.0, bytes_per_led))
+
+        elif preset == "up_down":
+            sweep = 0.5 + 0.5 * math.sin(t * tau)
+            pos = (ny + sweep) % 1.0
+            if pos < 0.5:
+                buf.extend(_lerp_color(primary_rgb, secondary_rgb, pos * 2.0, bytes_per_led))
+            else:
+                buf.extend(_lerp_color(secondary_rgb, tertiary_rgb, (pos - 0.5) * 2.0, bytes_per_led))
+
+        elif preset == "horizontal_flag":
+            ripple = 0.85 + 0.15 * math.sin((nx * 3.0 * scale - t * 1.5) * tau)
+            ny_r = max(0.0, min(0.999, ny + 0.04 * math.sin((nx * 3.0 * scale - t * 1.5) * tau)))
+            base = primary_rgb if ny_r > 0.66 else (secondary_rgb if ny_r > 0.33 else tertiary_rgb)
+            buf.extend(_rgb_bytes(base[0] * ripple, base[1] * ripple, base[2] * ripple, bytes_per_led))
+
+        elif preset == "vertical_flag":
+            ripple = 0.85 + 0.15 * math.sin((ny * 3.0 * scale - t * 1.5) * tau)
+            nx_r = max(0.0, min(0.999, nx + 0.04 * math.sin((ny * 3.0 * scale - t * 1.5) * tau)))
+            base = primary_rgb if nx_r < 0.33 else (secondary_rgb if nx_r < 0.66 else tertiary_rgb)
+            buf.extend(_rgb_bytes(base[0] * ripple, base[1] * ripple, base[2] * ripple, bytes_per_led))
+
+        elif preset == "eclipse":
+            dist = math.hypot(nx - 0.5, ny - 0.5)
+            ring_r = 0.28 + 0.05 * math.sin(t * tau)
+            if dist < ring_r - 0.04:
+                buf.extend(_rgb_bytes(tertiary_rgb[0] * 0.25, tertiary_rgb[1] * 0.25, tertiary_rgb[2] * 0.25, bytes_per_led))
+            else:
+                corona = max(0.0, 1.0 - abs(dist - ring_r) * 4.5)
+                ang = math.atan2(ny - 0.5, nx - 0.5) / tau
+                flare = 0.75 + 0.25 * math.sin((ang * 6.0 + t * 2.0) * tau)
+                c = _lerp_color(secondary_rgb, primary_rgb, max(0.0, min(1.0, (dist - ring_r) * 3.0)), 3)
+                k = corona * flare
+                buf.extend(_rgb_bytes(c[0] * k, c[1] * k, c[2] * k, bytes_per_led))
+
+        elif preset == "tartan":
+            gx = ((nx * 4.0 * scale - t * 0.25) % 1.0)
+            gy = ((ny * 4.0 * scale + t * 0.25) % 1.0)
+            vx = 1.0 if gx < 0.22 else (0.5 if gx < 0.5 else 0.0)
+            vy = 1.0 if gy < 0.22 else (0.5 if gy < 0.5 else 0.0)
+            if abs(gx - 0.75) < 0.05 or abs(gy - 0.75) < 0.05:
+                buf.extend(_rgb_bytes(*tertiary_rgb, bytes_per_led))
+            elif vx + vy >= 1.5:
+                buf.extend(_rgb_bytes(*primary_rgb, bytes_per_led))
+            elif vx + vy >= 0.8:
+                buf.extend(_lerp_color(primary_rgb, secondary_rgb, 0.5, bytes_per_led))
+            else:
+                buf.extend(_rgb_bytes(secondary_rgb[0] * 0.45, secondary_rgb[1] * 0.45, secondary_rgb[2] * 0.45, bytes_per_led))
+
+        elif preset == "pulse":
+            breath = 0.25 + 0.75 * (0.5 + 0.5 * math.sin(t * tau))
+            mix = 0.5 + 0.5 * math.sin((nx + ny + t * 0.5) * tau)
+            base = _lerp_color(primary_rgb, secondary_rgb, mix, 3)
+            buf.extend(_rgb_bytes(base[0] * breath, base[1] * breath, base[2] * breath, bytes_per_led))
+
+        elif preset == "shooting_star":
+            best_r = 0.0
+            best_g = 0.0
+            best_b = 0.0
+            for si in range(3):
+                prog = (t * (0.9 + si * 0.25) + si * 0.37) % 1.4
+                sx = prog - 0.1
+                sy = 0.9 - prog * 0.65 - si * 0.18
+                dx = nx - sx
+                dy = ny - sy
+                along = dx * 0.8 - dy * 0.6
+                perp = abs(dx * 0.6 + dy * 0.8)
+                if -0.35 <= along <= 0.05 and perp < 0.045:
+                    k = (1.0 - max(0.0, -along) / 0.35) * (1.0 - perp / 0.045)
+                    c = primary_rgb if si % 2 == 0 else secondary_rgb
+                    best_r = max(best_r, (255 if along > -0.04 else c[0]) * k)
+                    best_g = max(best_g, (255 if along > -0.04 else c[1]) * k)
+                    best_b = max(best_b, (255 if along > -0.04 else c[2]) * k)
+            buf.extend(_rgb_bytes(best_r + 6, best_g + 8, best_b + 20, bytes_per_led))
+
+        elif preset == "sliding_doors":
+            open_w = 0.45 * (0.5 + 0.5 * math.sin(t * tau))
+            d_center = abs(nx - 0.5)
+            if d_center < open_w:
+                k = max(0.0, 1.0 - d_center / max(0.01, open_w))
+                buf.extend(_lerp_color(secondary_rgb, primary_rgb, k, bytes_per_led))
+            elif abs(d_center - open_w) < 0.05:
+                buf.extend(_rgb_bytes(255, 255, 255, bytes_per_led))
+            else:
+                buf.extend(_rgb_bytes(tertiary_rgb[0] * 0.35, tertiary_rgb[1] * 0.35, tertiary_rgb[2] * 0.35, bytes_per_led))
+
+        elif preset == "twister":
+            dx = nx - 0.5
+            dy = ny - 0.5
+            dist = math.hypot(dx, dy)
+            ang = math.atan2(dy, dx) / tau
+            band = (ang * 3.0 + dist * 2.5 * scale - t * 1.4) % 1.0
+            if band < 0.33:
+                buf.extend(_rgb_bytes(*primary_rgb, bytes_per_led))
+            elif band < 0.66:
+                buf.extend(_rgb_bytes(*secondary_rgb, bytes_per_led))
+            else:
+                buf.extend(_rgb_bytes(*tertiary_rgb, bytes_per_led))
+
+        elif preset == "heart_mirror":
+            x = (nx - 0.5) * 2.6
+            y = (ny - 0.45) * 2.6
+            beat = 1.0 + 0.14 * max(0.0, math.sin(t * 2.0 * tau))
+            xs = x / beat
+            ys = y / beat
+            f = (xs * xs + ys * ys - 1.0) ** 3 - xs * xs * ys * ys * ys
+            if f <= 0.0:
+                glow = max(0.0, min(1.0, 1.0 + f * 0.8))
+                buf.extend(_lerp_color(primary_rgb, secondary_rgb, glow, bytes_per_led))
+            else:
+                ring = max(0.0, 1.0 - f * 1.8)
+                buf.extend(_lerp_color(tertiary_rgb, primary_rgb, ring * 0.5, bytes_per_led))
+
+        elif preset == "lightnings":
+            bolt_slot = int(t * 4.0)
+            phase_in = (t * 4.0) % 1.0
+            flash = max(0.0, 1.0 - phase_in * 4.0)
+            bolt_x = 0.2 + ((bolt_slot * 197) % 60) / 100.0
+            jag = 0.08 * math.sin((ny * 10.0 + bolt_slot * 1.7) * math.pi)
+            d = abs(nx - (bolt_x + jag))
+            if flash > 0.1 and d < 0.045:
+                k = flash * (1.0 - d / 0.045)
+                buf.extend(_rgb_bytes(235 * k, 245 * k, 255 * k, bytes_per_led))
+            else:
+                sky = 0.15 + 0.45 * flash * max(0.0, 1.0 - d * 2.0)
+                buf.extend(_rgb_bytes(tertiary_rgb[0] * sky + 12, tertiary_rgb[1] * sky + 8, tertiary_rgb[2] * sky + 28, bytes_per_led))
+
+        elif preset == "kaleido_spin":
+            dx = nx - 0.5
+            dy = ny - 0.5
+            dist = math.hypot(dx, dy)
+            ang = math.atan2(dy, dx)
+            fold = abs(((ang + t * tau) % (math.pi / 3.0)) - (math.pi / 6.0))
+            v = 0.5 + 0.5 * math.sin((dist * 6.0 * scale - t * 2.0 + fold * 4.0) * tau)
+            hue = (fold * 1.2 + dist * 0.8 + t * 0.4) % 1.0
+            buf.extend(_hsv_to_rgb_bytes(hue, 0.94, 0.25 + 0.75 * v, bytes_per_led))
+
+        elif preset == "comet":
+            ang = t * tau
+            cx = 0.5 + 0.35 * math.cos(ang)
+            cy = 0.5 + 0.35 * math.sin(ang)
+            best = 0.0
+            for k in range(10):
+                ka = ang - k * 0.14
+                tx = 0.5 + 0.35 * math.cos(ka)
+                ty = 0.5 + 0.35 * math.sin(ka)
+                d = math.hypot(nx - tx, ny - ty)
+                r = max(0.0, 1.0 - d / (0.14 - k * 0.008)) * (1.0 - k / 10.0)
+                if r > best:
+                    best = r
+            c = _lerp_color(tertiary_rgb, primary_rgb, best, 3)
+            buf.extend(_lerp_color(c, (255, 255, 255), best**3, bytes_per_led))
+
+        elif preset == "pinwheel":
+            dx = nx - 0.5
+            dy = ny - 0.5
+            ang = math.atan2(dy, dx) / tau
+            blades = (ang * 6.0 - t * 1.5) % 1.0
+            hue = (int(blades * 6.0) / 6.0 + t * 0.1) % 1.0
+            edge = 0.55 + 0.45 * math.sin(blades * tau)
+            buf.extend(_hsv_to_rgb_bytes(hue, 0.94, max(0.15, edge), bytes_per_led))
+
+        elif preset == "cyclone":
+            dx = nx - 0.5
+            dy = ny - 0.5
+            dist = math.hypot(dx, dy)
+            ang = math.atan2(dy, dx) / tau
+            arm = 0.5 + 0.5 * math.sin((ang * 2.0 + dist * 4.5 * scale - t * 2.0) * tau)
+            fade = max(0.0, 1.0 - dist * 1.35)
+            buf.extend(_hsv_to_rgb_bytes((dist * 0.6 + t * 0.35) % 1.0, 0.95, (arm**1.8) * fade + 0.08, bytes_per_led))
+
+        elif preset == "hypnosis":
+            dist = math.hypot(nx - 0.5, ny - 0.5) * 2.0
+            ring = math.sin((dist * 5.0 * scale - t * 2.2) * tau)
+            if ring > 0.0:
+                buf.extend(_lerp_color(primary_rgb, secondary_rgb, ring, bytes_per_led))
+            else:
+                buf.extend(_rgb_bytes(tertiary_rgb[0] * 0.2, tertiary_rgb[1] * 0.2, tertiary_rgb[2] * 0.2, bytes_per_led))
+
+        elif preset == "checkered_flag":
+            cx = int((nx + 0.04 * math.sin((ny * 3.0 + t) * tau)) * 6.0 * scale + t * 0.6)
+            cy = int((ny + 0.04 * math.cos((nx * 3.0 - t) * tau)) * 6.0 * scale)
+            if (cx + cy) % 2 == 0:
+                buf.extend(_rgb_bytes(*primary_rgb, bytes_per_led))
+            else:
+                buf.extend(_rgb_bytes(*secondary_rgb, bytes_per_led))
+
+        elif preset == "scanner":
+            sx = 0.5 + 0.44 * math.sin(t * 1.5 * tau)
+            d = abs(nx - sx)
+            beam = max(0.0, 1.0 - d * 5.5)
+            buf.extend(
+                _rgb_bytes(
+                    primary_rgb[0] * beam + tertiary_rgb[0] * 0.25,
+                    primary_rgb[1] * beam + tertiary_rgb[1] * 0.25,
+                    primary_rgb[2] * beam + tertiary_rgb[2] * 0.25,
+                    bytes_per_led,
+                )
+            )
+
+        elif preset == "fine_sparkles":
+            # Fine pinpoint LED sparkles scattered sparsely across a deep night background
+            seed_a = ((idx * 2654435761) & 0xFFFFFFFF) / 0xFFFFFFFF
+            seed_b = ((idx * 1597334677) & 0xFFFFFFFF) / 0xFFFFFFFF
+            tw = math.sin((t * (1.2 + seed_b * 1.8) + seed_a * 10.0) * tau)
+            spark = max(0.0, (tw - 0.80) / 0.20) ** 2
+            c = primary_rgb if idx % 3 == 0 else (secondary_rgb if idx % 3 == 1 else tertiary_rgb)
+            buf.extend(
+                _rgb_bytes(
+                    c[0] * spark + 4,
+                    c[1] * spark + 4,
+                    c[2] * spark + 10,
+                    bytes_per_led,
+                    255 * spark,
+                )
+            )
 
         else:
             hue = (ny + t) % 1.0

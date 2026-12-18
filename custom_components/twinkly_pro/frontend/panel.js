@@ -1,18 +1,17 @@
 /**
- * Twinkly Studio Pro v0.6.2 — Embedded Custom Web Panel for Home Assistant
- * Full mobile-app parity: Controls, Music Moods/Drivers, Hardware Timer, Live Gallery
- * with Filters & Packs, 3-Mode Aspect Mapping, Disk Cache, Cloud Sync, Scenes & Groups.
+ * Twinkly Studio Pro v0.7.0 — Embedded Custom Web Panel for Home Assistant
+ * Full mobile-app parity: Controls, Music Moods/Drivers, Hardware Timer, Live HD Gallery
+ * (5-column clean grid), GIF/Video Import, 3-Mode Mapping, Disk Cache, Cloud Discovery & Scenes.
  */
 
 import {
   FIT_MODE_LABELS,
   FIT_MODE_SHORT,
   computeEffectColor,
-  isPixelArtPreset,
   mapNormalizedCoords,
   renderSquarePreview,
   renderTileFrame,
-} from "./effects_engine.js?v=0.6.2";
+} from "./effects_engine.js?v=0.7.0";
 
 const _SEC_PER_MIN = 60;
 const _MIN_PER_DAY = 1440;
@@ -42,7 +41,7 @@ class TwinklyProPanel extends HTMLElement {
     this._statusMsg = "";
     this._statusType = "info";
 
-    this._version = "0.6.2";
+    this._version = "0.7.0";
     this._devices = [];
     this._presets = {};
     this._musicPresets = [];
@@ -82,6 +81,7 @@ class TwinklyProPanel extends HTMLElement {
     this._genFps = 24;
     this._genDuration = 6;
     this._previewEffectId = null;
+    this._previewRenderStyle = "hd_shader";
     this._previewView = "square"; // "square" | "garland"
     this._orbitAngle = 0.0;
     this._autoRotate = false;
@@ -165,7 +165,8 @@ class TwinklyProPanel extends HTMLElement {
 
   _safeUrl(val) {
     const s = String(val || "").trim();
-    return /^https?:\/\//i.test(s) ? s : "";
+    if (/^https?:\/\//i.test(s) || s.startsWith("/twinkly_pro_media/")) return s;
+    return "";
   }
 
   _updateStatus(msg, type = "info") {
@@ -399,6 +400,91 @@ class TwinklyProPanel extends HTMLElement {
     }
   }
 
+  async _importMediaFile(file, name, fps = 15) {
+    if (!this._hass || !file) return;
+    if (file.size > 6 * 1024 * 1024) {
+      this._updateStatus("Файл слишком большой (макс. 6 МБ)", "error");
+      return;
+    }
+    this._updateStatus(`Импорт «${name}» и компиляция 3 режимов...`, "info");
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("Ошибка чтения файла"));
+        reader.readAsDataURL(file);
+      });
+
+      const gridSize = 20;
+      const sampleCanvas = document.createElement("canvas");
+      sampleCanvas.width = gridSize;
+      sampleCanvas.height = gridSize;
+      const sctx = sampleCanvas.getContext("2d");
+      const grabFrame = (source) => {
+        sctx.clearRect(0, 0, gridSize, gridSize);
+        sctx.drawImage(source, 0, 0, gridSize, gridSize);
+        const img = sctx.getImageData(0, 0, gridSize, gridSize).data;
+        const rows = [];
+        let p = 0;
+        for (let y = 0; y < gridSize; y++) {
+          const row = [];
+          for (let x = 0; x < gridSize; x++) {
+            row.push([img[p], img[p + 1], img[p + 2]]);
+            p += 4;
+          }
+          rows.push(row);
+        }
+        return rows;
+      };
+
+      const framesGrid = [];
+      if (file.type.startsWith("video/")) {
+        const video = document.createElement("video");
+        video.muted = true;
+        video.playsInline = true;
+        video.src = dataUrl;
+        await new Promise((resolve, reject) => {
+          video.onloadedmetadata = resolve;
+          video.onerror = () => reject(new Error("Не удалось декодировать видео"));
+        });
+        const dur = Math.min(4.0, Math.max(0.5, video.duration || 2.0));
+        const count = Math.min(36, Math.max(6, Math.round(dur * Math.min(fps, 12))));
+        for (let i = 0; i < count; i++) {
+          video.currentTime = (i / Math.max(1, count - 1)) * dur;
+          await new Promise((resolve) => { video.onseeked = resolve; });
+          framesGrid.push(grabFrame(video));
+        }
+      } else {
+        const imgEl = new Image();
+        imgEl.src = dataUrl;
+        await new Promise((resolve, reject) => {
+          imgEl.onload = resolve;
+          imgEl.onerror = () => reject(new Error("Не удалось прочитать изображение"));
+        });
+        const frame = grabFrame(imgEl);
+        for (let i = 0; i < 10; i++) framesGrid.push(frame);
+      }
+
+      const res = await this._hass.callWS({
+        type: "twinkly_pro/import_media",
+        name,
+        media_data_url: dataUrl,
+        frames_grid: framesGrid,
+        fps,
+        tags: ["Pixelart"],
+        render_style: file.type.startsWith("video/") ? "hd_shader" : "pixel_matrix",
+      });
+      if (res?.gallery) this._gallery = res.gallery;
+      if (res?.devices) this._devices = res.devices;
+      if (res?.cache_stats) this._cacheStats = res.cache_stats;
+      this._modal = null;
+      this._updateStatus(`Импортировано «${name}» (вариантов в кэше: ${res?.compiled_variants || 0})`, "ok");
+      this._renderContent();
+    } catch (err) {
+      this._updateStatus(`Ошибка импорта: ${err.message || err}`, "error");
+    }
+  }
+
   async _savePlaylist() {
     const dev = this._currentDevice;
     if (!dev || !this._hass) return;
@@ -463,13 +549,13 @@ class TwinklyProPanel extends HTMLElement {
             continue;
           }
           const preset = canvas.getAttribute("data-tile-preset") || "rainbow_wave";
+          const rstyle = canvas.getAttribute("data-tile-style") || "";
           let params = {};
           const rawP = canvas.getAttribute("data-tile-params");
           if (rawP) {
             try { params = JSON.parse(rawP); } catch { params = {}; }
           }
-          const grid = Number(canvas.getAttribute("data-tile-grid")) || 0;
-          renderTileFrame(canvas, preset, params, phase, grid);
+          renderTileFrame(canvas, preset, params, phase, 0, rstyle);
         }
       }
       this._animFrameId = requestAnimationFrame(step);
@@ -514,7 +600,7 @@ class TwinklyProPanel extends HTMLElement {
     };
 
     if (this._previewView === "square") {
-      renderSquarePreview(canvas, this._genPreset, params, phase);
+      renderSquarePreview(canvas, this._genPreset, params, phase, this._previewRenderStyle);
       return;
     }
 
@@ -806,16 +892,29 @@ class TwinklyProPanel extends HTMLElement {
         }
         .sub-tab.active { color: #fff; border-bottom-color: #fff; }
 
-        .gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 14px; }
+        .gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 14px 12px; }
         .eff-tile {
-          background: #100c1e; border: 1.5px solid #2b2244; border-radius: 14px;
-          overflow: hidden; display: flex; flex-direction: column; transition: border-color 0.15s, box-shadow 0.15s;
+          background: transparent; border: none; display: flex; flex-direction: column;
+          align-items: center; gap: 6px; cursor: pointer;
         }
-        .eff-tile.preview-active {
-          border-color: #ff5e3a; box-shadow: 0 0 0 2px rgba(255,94,58,0.28);
+        .eff-preview-wrap {
+          position: relative; width: 100%; aspect-ratio: 1 / 1; background: #06040e;
+          border-radius: 16px; overflow: hidden; border: 2px solid #28203f;
+          transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
         }
-        .eff-preview-wrap { position: relative; aspect-ratio: 1 / 1; background: #080612; cursor: pointer; }
-        .eff-preview-wrap canvas, .eff-preview-wrap img { width: 100%; height: 100%; display: block; object-fit: cover; }
+        .eff-tile:hover .eff-preview-wrap { transform: translateY(-2px); border-color: #4f4178; }
+        .eff-tile.preview-active .eff-preview-wrap {
+          border-color: #ff5e3a; box-shadow: 0 0 0 3px rgba(255,94,58,0.28);
+        }
+        .eff-preview-wrap canvas, .eff-preview-wrap img, .eff-preview-wrap video { width: 100%; height: 100%; display: block; object-fit: cover; }
+        .eff-label {
+          font-size: 12px; font-weight: 500; color: #e9e4f5; text-align: center;
+          width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25;
+        }
+        .eff-dot-cache { position: absolute; bottom: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: #34d399; box-shadow: 0 0 6px #34d399; }
+        .eff-dot-fav { position: absolute; top: 6px; right: 6px; font-size: 12px; color: #facc15; text-shadow: 0 1px 4px #000; }
+        .preview-sticky { position: sticky; top: 14px; }
+        .diag-pre { background: #0a0714; border: 1px solid #2b2244; border-radius: 10px; padding: 10px; font-family: monospace; font-size: 11px; color: #c4b5fd; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
         .eff-overlay-top { position: absolute; top: 6px; left: 6px; right: 6px; display: flex; justify-content: space-between; align-items: flex-start; gap: 4px; pointer-events: none; }
         .eff-fav { pointer-events: auto; background: rgba(13,10,26,0.72); border: none; color: #fff; border-radius: 50%; width: 26px; height: 26px; cursor: pointer; font-size: 13px; }
         .eff-body { padding: 10px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
@@ -934,7 +1033,7 @@ class TwinklyProPanel extends HTMLElement {
             </div>
           </div>
 
-          <div class="card">
+          <div class="card preview-sticky">
             <div class="card-title">
               <span id="preview-title">Предпросмотр: ${this._esc(this._genName || this._genPreset)}</span>
               ${
@@ -958,12 +1057,21 @@ class TwinklyProPanel extends HTMLElement {
                 <button class="seg-btn ${this._previewView === "garland" ? "active" : ""}" data-preview-view="garland">✦ Гирлянда</button>
               </div>
             </div>
-            <canvas id="led-preview-canvas" width="64" height="64"></canvas>
+            <canvas id="led-preview-canvas" width="160" height="160"></canvas>
             <div style="margin-top:8px; text-align:center; font-size:11px; color:#9c92b8;">
               Режим маппинга: <b>${this._esc(FIT_MODE_SHORT[this._fitMode])}</b>
             </div>
             <div style="margin-top:8px; display:flex; justify-content:center;">
               ${this._renderFitSelector(true)}
+            </div>
+            <div class="btn-row" style="margin-top:12px; justify-content:center;">
+              <button class="btn btn-sm btn-accent" id="btn-preview-rt">▶ Live</button>
+              <button class="btn btn-sm btn-primary" id="btn-preview-upload">⬇ Загрузить</button>
+              ${
+                this._previewEffectId
+                  ? `<button class="btn btn-sm" id="btn-preview-fav" title="В избранное">${this._favorites.has(this._previewEffectId) ? "★" : "☆"}</button>`
+                  : ""
+              }
             </div>
             <div class="btn-row" style="margin-top:10px; justify-content:space-between; font-size:11.5px; color:#9c92b8;">
               <span>Кэш: <b>${Number(this._cacheStats.entries) || 0}</b> зап. (${Number(this._cacheStats.total_mb) || 0} МБ)</span>
@@ -1190,6 +1298,7 @@ class TwinklyProPanel extends HTMLElement {
             <button class="btn btn-icon" id="btn-open-filters" title="Фильтры">⚙</button>
           </div>
           <div class="btn-row">
+            <button class="btn btn-sm" id="btn-open-import">＋ GIF/Видео</button>
             <button class="btn btn-sm btn-accent" id="btn-open-cloud">☁️ Облако${cs.cloud_effects_count ? ` (${cs.cloud_effects_count})` : ""}</button>
             <button class="btn btn-sm btn-primary" id="btn-precompile-all">⚡ Кэш 3 режимов</button>
           </div>
@@ -1227,35 +1336,24 @@ class TwinklyProPanel extends HTMLElement {
               ? items
                   .map((item) => {
                     const isFav = this._favorites.has(item.id);
+                    const safeVideo = this._safeUrl(item.video_url);
                     const safePreview = this._safeUrl(item.preview_url);
-                    const res = isPixelArtPreset(item.preset) ? 16 : 32;
+                    const hasCache = Boolean((dev?.cached_effects?.[item.id] || []).length);
+                    const rstyle = item.render_style || "";
                     return `
-                      <div class="eff-tile ${this._previewEffectId === item.id ? "preview-active" : ""}">
-                        <div class="eff-preview-wrap" data-gallery-preview="${this._esc(item.id)}" title="Нажмите для предпросмотра">
+                      <div class="eff-tile ${this._previewEffectId === item.id ? "preview-active" : ""}" data-gallery-preview="${this._esc(item.id)}" title="${this._esc(item.description || item.name)}">
+                        <div class="eff-preview-wrap">
                           ${
-                            safePreview
+                            safeVideo
+                              ? `<video src="${this._esc(safeVideo)}" autoplay loop muted playsinline preload="metadata"></video>`
+                              : safePreview
                               ? `<img src="${this._esc(safePreview)}" alt="${this._esc(item.name)}" loading="lazy" />`
-                              : `<canvas width="${res}" height="${res}" style="image-rendering:${isPixelArtPreset(item.preset) ? "pixelated" : "auto"};" data-tile-preset="${this._esc(item.preset)}" data-tile-params="${this._tileParamsAttr(item)}" data-tile-grid="${res}"></canvas>`
+                              : `<canvas width="88" height="88" data-tile-preset="${this._esc(item.preset)}" data-tile-style="${this._esc(rstyle)}" data-tile-params="${this._tileParamsAttr(item)}"></canvas>`
                           }
-                          <div class="eff-overlay-top">
-                            <div style="display:flex; gap:3px; flex-wrap:wrap;">
-                              ${item.source === "cloud" ? `<span class="badge badge-cloud">Облако</span>` : item.source === "custom" ? `<span class="badge badge-custom">Мой</span>` : ""}
-                              ${this._cacheBadgeHtml(dev, item.id)}
-                            </div>
-                            <button class="eff-fav" data-fav-id="${this._esc(item.id)}" title="В избранное">${isFav ? "★" : "☆"}</button>
-                          </div>
+                          ${isFav ? `<span class="eff-dot-fav">★</span>` : ""}
+                          ${hasCache ? `<span class="eff-dot-cache" title="В кэше (${(dev.cached_effects[item.id] || []).length}/3)"></span>` : ""}
                         </div>
-                        <div class="eff-body">
-                          <div class="eff-title" title="${this._esc(item.name)}">${this._esc(item.name)}</div>
-                          <div class="eff-tags">
-                            ${(item.tags || []).slice(0, 2).map((t) => `<span class="badge">${this._esc(t)}</span>`).join("")}
-                          </div>
-                          <div class="eff-actions">
-                            <button class="btn btn-sm" data-gallery-preview="${this._esc(item.id)}">👁 Превью</button>
-                            <button class="btn btn-sm btn-accent" data-gallery-rt="${this._esc(item.id)}">Live</button>
-                            <button class="btn btn-sm btn-primary" data-gallery-upload="${this._esc(item.id)}">Загрузить</button>
-                          </div>
-                        </div>
+                        <div class="eff-label">${this._esc(item.name)}</div>
                       </div>`;
                   })
                   .join("")
@@ -1285,19 +1383,12 @@ class TwinklyProPanel extends HTMLElement {
               ${effs
                 .map(
                   (item) => `
-                <div class="eff-tile ${this._previewEffectId === item.id ? "preview-active" : ""}">
-                  <div class="eff-preview-wrap" data-gallery-preview="${this._esc(item.id)}" title="Нажмите для предпросмотра">
-                    <canvas width="${isPixelArtPreset(item.preset) ? 16 : 32}" height="${isPixelArtPreset(item.preset) ? 16 : 32}" style="image-rendering:${isPixelArtPreset(item.preset) ? "pixelated" : "auto"};" data-tile-preset="${this._esc(item.preset)}" data-tile-params="${this._tileParamsAttr(item)}" data-tile-grid="${isPixelArtPreset(item.preset) ? 16 : 32}"></canvas>
-                    <div class="eff-overlay-top">${this._cacheBadgeHtml(dev, item.id)}</div>
+                <div class="eff-tile ${this._previewEffectId === item.id ? "preview-active" : ""}" data-gallery-preview="${this._esc(item.id)}" title="${this._esc(item.description || item.name)}">
+                  <div class="eff-preview-wrap">
+                    <canvas width="88" height="88" data-tile-preset="${this._esc(item.preset)}" data-tile-style="${this._esc(item.render_style || "")}" data-tile-params="${this._tileParamsAttr(item)}"></canvas>
+                    ${(dev?.cached_effects?.[item.id] || []).length ? `<span class="eff-dot-cache"></span>` : ""}
                   </div>
-                  <div class="eff-body">
-                    <div class="eff-title">${this._esc(item.name)}</div>
-                    <div class="eff-actions">
-                      <button class="btn btn-sm" data-gallery-preview="${this._esc(item.id)}">👁 Превью</button>
-                      <button class="btn btn-sm btn-accent" data-gallery-rt="${this._esc(item.id)}">Live</button>
-                      <button class="btn btn-sm btn-primary" data-gallery-upload="${this._esc(item.id)}">Загрузить</button>
-                    </div>
-                  </div>
+                  <div class="eff-label">${this._esc(item.name)}</div>
                 </div>`
                 )
                 .join("")}
@@ -1334,7 +1425,7 @@ class TwinklyProPanel extends HTMLElement {
                   <div class="pack-thumbs">
                     ${thumbs
                       .map(
-                        (t) => `<canvas width="16" height="16" style="image-rendering:${isPixelArtPreset(t.preset) ? "pixelated" : "auto"};" data-tile-preset="${this._esc(t.preset)}" data-tile-params="${this._tileParamsAttr(t)}" data-tile-grid="16"></canvas>`
+                        (t) => `<canvas width="88" height="88" data-tile-preset="${this._esc(t.preset)}" data-tile-style="${this._esc(t.render_style || "")}" data-tile-params="${this._tileParamsAttr(t)}"></canvas>`
                       )
                       .join("")}
                   </div>
@@ -1626,6 +1717,15 @@ class TwinklyProPanel extends HTMLElement {
         </div>`;
     } else if (this._modal === "cloud") {
       const cs = this._cloudStatus || {};
+      const diag = cs.diagnostics || {};
+      const okMap = diag.ok_endpoints || {};
+      const okKeys = Object.keys(okMap);
+      const probed = diag.endpoints_probed || {};
+      const diagSummary = JSON.stringify(
+        { ok_endpoints: okMap, found_effects: diag.found_effects || 0, found_packs: diag.found_packs || 0, probed_count: Object.keys(probed).length, status_codes: probed },
+        null,
+        2
+      );
       root.innerHTML = `
         <div class="modal-backdrop" id="modal-bg">
           <div class="modal-card">
@@ -1637,7 +1737,7 @@ class TwinklyProPanel extends HTMLElement {
               Статус: <b>${cs.authenticated ? "Подключено ✓" : "Не выполнено"}</b><br/>
               ${cs.email ? `Аккаунт: <b>${this._esc(cs.email)}</b><br/>` : ""}
               ${cs.last_sync ? `Последняя синхронизация: <b>${this._esc(cs.last_sync)}</b><br/>` : ""}
-              Эффектов из облака: <b>${Number(cs.cloud_effects_count) || 0}</b>
+              Эффектов из облака: <b>${Number(cs.cloud_effects_count) || 0}</b> • Наборов: <b>${Number(cs.cloud_packs_count) || 0}</b>
             </div>
             <div class="form-grid">
               <div class="field"><label>Email (для входа / обновления токена)</label><input type="email" id="cld-email" value="${this._esc(cs.email || "")}" /></div>
@@ -1647,9 +1747,38 @@ class TwinklyProPanel extends HTMLElement {
               <input type="checkbox" id="cld-precompile" checked />
               Сразу предкомпилировать новые эффекты (3 режима) для всех гирлянд
             </label>
-            <div class="btn-row" style="justify-content:flex-end;">
-              ${cs.authenticated ? `<button class="btn btn-accent" id="btn-cld-refresh">↻ Обновить по токену</button>` : ""}
+            <div class="btn-row" style="justify-content:flex-end; margin-bottom:14px;">
+              ${cs.authenticated ? `<button class="btn btn-accent" id="btn-cld-refresh">↻ Сканировать облако</button>` : ""}
               <button class="btn btn-primary" id="btn-cld-login">Войти и синхронизировать</button>
+            </div>
+            <details>
+              <summary style="cursor:pointer; font-size:12.5px; font-weight:600; color:#c4b5fd; margin-bottom:8px;">
+                Диагностика облачных эндпоинтов (200 OK: ${okKeys.length} из ${Object.keys(probed).length})
+              </summary>
+              <pre class="diag-pre" id="cld-diag-json">${this._esc(diagSummary)}</pre>
+              <button class="btn btn-sm" id="btn-copy-diag" style="margin-top:8px;">📋 Копировать диагностику</button>
+            </details>
+          </div>
+        </div>`;
+    } else if (this._modal === "import_media") {
+      root.innerHTML = `
+        <div class="modal-backdrop" id="modal-bg">
+          <div class="modal-card">
+            <div class="modal-head"><h3>Импорт GIF / Изображения / Видео</h3><button class="btn btn-icon" id="modal-close">✕</button></div>
+            <p style="font-size:12.5px; color:#b7add0; margin-top:0;">
+              Файл сохраняется в HD-качестве для предпросмотра на плитке и автоматически компилируется под каждую вашу гирлянду в 3 режимах маппинга (Заполнить / Исходный / Растянуть).
+            </p>
+            <div class="form-grid">
+              <div class="field"><label>Название эффекта</label><input type="text" id="imp-name" placeholder="Например: Pacman / Ukraine" maxlength="32" /></div>
+              <div class="field"><label>FPS анимации (5..30)</label><input type="number" id="imp-fps" min="5" max="30" value="15" /></div>
+            </div>
+            <div class="field" style="margin-bottom:14px;">
+              <label>Выберите файл (GIF, PNG, WebP, JPG, MP4, WebM — до 6 МБ)</label>
+              <input type="file" id="imp-file" accept="image/gif,image/png,image/webp,image/jpeg,video/mp4,video/webm" />
+            </div>
+            <div class="btn-row" style="justify-content:flex-end;">
+              <button class="btn" id="modal-close-2">Отмена</button>
+              <button class="btn btn-primary" id="btn-imp-submit">Импортировать и кэшировать</button>
             </div>
           </div>
         </div>`;
@@ -1735,6 +1864,23 @@ class TwinklyProPanel extends HTMLElement {
       const pass = root.querySelector("#cld-pass")?.value || "";
       const pre = Boolean(root.querySelector("#cld-precompile")?.checked);
       this._runCloudSync(email, pass, pre);
+    });
+    root.querySelector("#btn-copy-diag")?.addEventListener("click", async () => {
+      const txt = root.querySelector("#cld-diag-json")?.textContent || "";
+      try {
+        await navigator.clipboard.writeText(txt);
+        this._updateStatus("Диагностика скопирована в буфер обмена", "ok");
+      } catch {
+        this._updateStatus("Выделите и скопируйте текст вручную", "info");
+      }
+    });
+    root.querySelector("#btn-imp-submit")?.addEventListener("click", async () => {
+      const fileInp = root.querySelector("#imp-file");
+      const file = fileInp?.files?.[0];
+      if (!file) { this._updateStatus("Выберите файл для импорта", "error"); return; }
+      const name = root.querySelector("#imp-name")?.value?.trim() || file.name.replace(/\.[^.]+$/, "").slice(0, 32) || "Imported";
+      const fps = Math.max(5, Math.min(30, parseInt(root.querySelector("#imp-fps")?.value, 10) || 15));
+      await this._importMediaFile(file, name, fps);
     });
 
     root.querySelector("#btn-confirm-del")?.addEventListener("click", () => {
@@ -1923,6 +2069,21 @@ class TwinklyProPanel extends HTMLElement {
       this._modal = "cloud";
       this._renderModal();
     });
+    root.querySelector("#btn-open-import")?.addEventListener("click", () => {
+      this._modal = "import_media";
+      this._renderModal();
+    });
+    root.querySelector("#btn-preview-rt")?.addEventListener("click", () => {
+      const tpl = this._gallery.find((g) => g.id === this._previewEffectId);
+      this._applyStudioEffect("rt", tpl || null);
+    });
+    root.querySelector("#btn-preview-upload")?.addEventListener("click", () => {
+      const tpl = this._gallery.find((g) => g.id === this._previewEffectId);
+      this._applyStudioEffect("upload", tpl || null);
+    });
+    root.querySelector("#btn-preview-fav")?.addEventListener("click", () => {
+      if (this._previewEffectId) this._studioDataAction("toggle_favorite", { effect_id: this._previewEffectId });
+    });
     root.querySelector("#btn-precompile-all")?.addEventListener("click", () => {
       const ids = this._getFilteredGallery().map((i) => i.id);
       this._precompileEffects(ids);
@@ -1938,6 +2099,7 @@ class TwinklyProPanel extends HTMLElement {
       const tpl = this._gallery.find((g) => g.id === id);
       if (!tpl) return null;
       this._previewEffectId = tpl.id;
+      this._previewRenderStyle = tpl.render_style || "";
       this._genPreset = tpl.preset;
       this._genName = tpl.name;
       this._genFps = tpl.fps || 22;

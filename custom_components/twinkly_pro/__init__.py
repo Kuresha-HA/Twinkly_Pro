@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
@@ -43,6 +44,7 @@ from .twinkly_client import (
     SyncInfo,
     TwinklyCloudClient,
     TwinklyMovieCache,
+    compile_2d_grid_movie,
     compute_layout_hash,
     normalize_fit_mode,
     validate_effect_params,
@@ -81,6 +83,16 @@ _STUDIO_STORAGE_KEY = f"{DOMAIN}_studio"
 _CLOUD_AUTH_STORAGE_KEY = f"{DOMAIN}_cloud_auth"
 _MAX_USER_SCENES = 20
 _CLOUD_SYNC_INTERVAL = timedelta(hours=24)
+_MEDIA_STATIC_PATH = "/twinkly_pro_media"
+_MAX_IMPORT_BYTES = 6 * 1024 * 1024  # 6 MB safety budget for imported GIF/WebP/MP4 previews
+_ALLOWED_MEDIA_MIME_EXT: dict[str, str] = {
+    "image/gif": ".gif",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/jpeg": ".jpg",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+}
 
 
 def _default_domain_data() -> dict[str, Any]:
@@ -224,7 +236,7 @@ async def _async_run_cloud_sync(
             "message": "Токен Twinkly Cloud не настроен. Войдите в аккаунт для синхронизации.",
         }
 
-    result = await cloud.fetch_cloud_effects_catalog()
+    result = await cloud.fetch_cloud_effects_catalog(verbose_log=True)
     studio = domain_data["studio_data"]
     studio["cloud_effects"] = result.get("cloud_effects", [])
     studio["cloud_packs"] = result.get("cloud_packs", [])
@@ -1003,13 +1015,20 @@ async def _async_register_studio_panel(hass: HomeAssistant) -> None:
         return
 
     frontend_dir = Path(__file__).parent / "frontend"
+    media_dir = Path(hass.config.path(".storage", "twinkly_pro_media"))
+    media_dir.mkdir(parents=True, exist_ok=True)
     await hass.http.async_register_static_paths(
         [
             StaticPathConfig(
                 PANEL_STATIC_PATH,
                 str(frontend_dir),
                 cache_headers=False,
-            )
+            ),
+            StaticPathConfig(
+                _MEDIA_STATIC_PATH,
+                str(media_dir),
+                cache_headers=True,
+            ),
         ]
     )
 
@@ -1177,6 +1196,7 @@ if _HAS_HA:
         websocket_api.async_register_command(hass, ws_precompile_effects)
         websocket_api.async_register_command(hass, ws_cloud_sync)
         websocket_api.async_register_command(hass, ws_studio_data)
+        websocket_api.async_register_command(hass, ws_import_media)
         domain_data["ws_registered"] = True
 
     def _require_admin_user(
@@ -1391,16 +1411,55 @@ if _HAS_HA:
                 )
                 movie_id = None
             else:
-                movie_id = await coord.async_upload_generated_movie(
-                    name=msg["name"][:32],
-                    preset=msg["preset"],
-                    duration_seconds=float(msg["duration"]),
-                    fps=int(msg["fps"]),
-                    params=clean_params,
-                    activate=True,
-                    fit_mode=fit_mode,
-                    effect_id=msg.get("effect_id"),
-                )
+                # If an imported media effect already exists in disk cache for this exact layout & fit mode, upload it directly
+                effect_id = msg.get("effect_id")
+                uploaded_from_media_cache = False
+                if effect_id and movie_cache is not None and str(effect_id).startswith("media_"):
+                    target = coord.get_target_coordinator(strict=True)
+                    async with target._cmd_lock:
+                        gestalt = await target.client.get_gestalt()
+                        layout = await target.client.get_layout()
+                        lh = compute_layout_hash(layout.coordinates)
+                        mac = gestalt.mac or target.coord_id
+                        # Look up any cached variant matching (mac, lh, effect_id, fit_mode)
+                        cached_match = None
+                        for meta_k, meta_v in list(getattr(movie_cache, "_index", {}).items()):
+                            if (
+                                str(meta_v.get("mac", "")).lower() == mac.lower()
+                                and str(meta_v.get("layout_hash", "")) == lh
+                                and str(meta_v.get("effect_id", "")) == str(effect_id)
+                                and str(meta_v.get("fit_mode", "")) == fit_mode
+                            ):
+                                cached_match = await hass.async_add_executor_job(movie_cache.get, meta_k)
+                                break
+                        if cached_match is not None:
+                            if target.streamer.is_streaming:
+                                await target.streamer.stop()
+                            movie_id = await target.client.upload_movie(
+                                name=msg["name"][:32],
+                                raw_frames=cached_match.raw_bytes,
+                                frames_number=cached_match.frames_number,
+                                fps=cached_match.fps,
+                                leds_per_frame=gestalt.number_of_led,
+                                unique_id=cached_match.unique_id,
+                                activate=True,
+                            )
+                            target._force_catalog_refresh = True
+                            uploaded_from_media_cache = True
+                    if uploaded_from_media_cache:
+                        await target.async_request_refresh()
+
+                if not uploaded_from_media_cache:
+                    movie_id = await coord.async_upload_generated_movie(
+                        name=msg["name"][:32],
+                        preset=msg["preset"],
+                        duration_seconds=float(msg["duration"]),
+                        fps=int(msg["fps"]),
+                        params=clean_params,
+                        activate=True,
+                        fit_mode=fit_mode,
+                        effect_id=effect_id,
+                    )
 
             connection.send_result(
                 msg["id"],
@@ -1717,6 +1776,163 @@ if _HAS_HA:
             )
         except Exception as err:
             _LOGGER.exception("Error in twinkly_pro/save_playlist")
+            connection.send_error(msg["id"], "execution_error", str(err))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "twinkly_pro/import_media",
+            vol.Required("name"): vol.All(str, vol.Length(min=1, max=32)),
+            vol.Optional("media_data_url", default=""): str,
+            vol.Optional("frames_grid", default=[]): list,
+            vol.Optional("fps", default=15): vol.All(
+                vol.Coerce(int), vol.Range(min=MIN_FPS, max=30)
+            ),
+            vol.Optional("tags", default=["Pixelart"]): [str],
+            vol.Optional("render_style", default="hd_shader"): vol.In(
+                ["hd_shader", "pixel_matrix", "fine_particles"]
+            ),
+        }
+    )
+    @websocket_api.async_response
+    async def ws_import_media(
+        hass: HomeAssistant,
+        connection: websocket_api.ActiveConnection,
+        msg: dict[str, Any],
+    ) -> None:
+        """Import a user GIF/WebP/PNG/JPEG/MP4/WebM effect with 3-mode cached mapping for all garlands."""
+        if not _require_admin_user(connection, msg["id"]):
+            return
+
+        domain_data = await _async_ensure_stores_loaded(hass)
+        movie_cache: TwinklyMovieCache = domain_data["movie_cache"]
+        studio = domain_data["studio_data"]
+
+        try:
+            eff_id = f"media_{uuid.uuid4().hex[:10]}"
+            name = str(msg["name"]).strip()[:32]
+            fps = max(MIN_FPS, min(30, int(msg.get("fps", 15))))
+            tags = [str(t)[:24] for t in (msg.get("tags") or ["Pixelart"])][:8]
+            render_style = str(msg.get("render_style") or "hd_shader")
+            preview_url = ""
+            video_url = ""
+
+            data_url = str(msg.get("media_data_url") or "")
+            if data_url.startswith("data:") and ";base64," in data_url:
+                header, b64_part = data_url.split(";base64,", 1)
+                mime = header[5:].split(";", 1)[0].strip().lower()
+                ext = _ALLOWED_MEDIA_MIME_EXT.get(mime)
+                if not ext:
+                    raise ValueError(f"Неподдерживаемый формат файла: {mime}")
+                raw_media = base64.b64decode(b64_part)
+                if len(raw_media) > _MAX_IMPORT_BYTES:
+                    raise ValueError(f"Файл превышает лимит 6 МБ ({len(raw_media)} байт)")
+                media_dir = Path(hass.config.path(".storage", "twinkly_pro_media"))
+                media_dir.mkdir(parents=True, exist_ok=True)
+                out_path = media_dir / f"{eff_id}{ext}"
+                await hass.async_add_executor_job(out_path.write_bytes, raw_media)
+                served_url = f"{_MEDIA_STATIC_PATH}/{eff_id}{ext}"
+                if ext in (".mp4", ".webm"):
+                    video_url = served_url
+                else:
+                    preview_url = served_url
+
+            frames_grid = msg.get("frames_grid") or []
+            if len(frames_grid) > 120:
+                raise ValueError("Слишком много кадров (макс. 120)")
+            compiled_variants = 0
+            if frames_grid:
+                coordinators = _sync_active_coordinators(hass)
+                for coord in coordinators.values():
+                    if coord.is_music_dongle or not coord.data or not coord.data.layout.coordinates:
+                        continue
+                    snap = coord.data
+                    mac = (snap.gestalt.mac or coord.coord_id).lower()
+                    lh = compute_layout_hash(snap.layout.coordinates)
+                    for fm in VALID_FIT_MODES:
+                        raw_bytes, frames_cnt, uid = await hass.async_add_executor_job(
+                            compile_2d_grid_movie,
+                            frames_grid,
+                            snap.layout.coordinates,
+                            fps,
+                            snap.gestalt.bytes_per_led or 3,
+                            fm,
+                            snap.gestalt.led_profile or "RGB",
+                        )
+                        ckey = TwinklyMovieCache.make_key(
+                            mac=mac,
+                            layout_hash=lh,
+                            effect_id=eff_id,
+                            fit_mode=fm,
+                            params_hash="media_grid",
+                            fps=fps,
+                            duration=max(0.5, frames_cnt / float(fps)),
+                            bytes_per_led=snap.gestalt.bytes_per_led or 3,
+                            color_profile=snap.gestalt.led_profile or "RGB",
+                        )
+                        await hass.async_add_executor_job(
+                            movie_cache.put,
+                            ckey,
+                            raw_bytes,
+                            frames_cnt,
+                            fps,
+                            uid,
+                            {
+                                "mac": mac,
+                                "layout_hash": lh,
+                                "effect_id": eff_id,
+                                "preset": "rainbow_wave",
+                                "fit_mode": fm,
+                                "params_hash": "media_grid",
+                            },
+                        )
+                        compiled_variants += 1
+
+            new_eff = {
+                "id": eff_id,
+                "name": name,
+                "category": "Imported",
+                "preset": "rainbow_wave",
+                "tags": tags,
+                "pack_id": None,
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "compatibility": ["all"],
+                "source": "custom",
+                "render_style": render_style,
+                "preview_res": 160,
+                "preview_url": preview_url,
+                "video_url": video_url,
+                "fps": fps,
+                "duration": round(max(1.0, len(frames_grid) / float(fps)), 1) if frames_grid else 6.0,
+                "params": {
+                    "speed": 1.0,
+                    "scale": 1.0,
+                    "primary_color": "#ff007f",
+                    "secondary_color": "#00e5ff",
+                    "tertiary_color": "#7c00ff",
+                },
+                "description": "Импортированный медиа-эффект с 3 режимами маппинга в кэше",
+            }
+            customs: list[dict[str, Any]] = list(studio.get("custom_effects") or [])
+            customs.insert(0, new_eff)
+            studio["custom_effects"] = customs[:200]
+            await _async_save_studio_data(hass)
+
+            coordinators = _sync_active_coordinators(hass)
+            connection.send_result(
+                msg["id"],
+                {
+                    "effect": new_eff,
+                    "compiled_variants": compiled_variants,
+                    "gallery": _build_merged_gallery(domain_data),
+                    "devices": [
+                        _serialize_coordinator(eid, c, movie_cache=movie_cache)
+                        for eid, c in coordinators.items()
+                    ],
+                    "cache_stats": movie_cache.stats(),
+                },
+            )
+        except Exception as err:
+            _LOGGER.exception("Error in twinkly_pro/import_media")
             connection.send_error(msg["id"], "execution_error", str(err))
 
     @websocket_api.websocket_command(
