@@ -475,30 +475,73 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
   }
 }
 
-/**
- * Draw an animated pixel-grid preview tile (fast, crisp, matches Twinkly app gallery tiles).
- */
-export function renderTileFrame(canvas, preset, params, phase, gridSize = 12) {
+export const PIXEL_ART_PRESETS = new Set([
+  "pixel_heart",
+  "pixel_arcade",
+  "halloween_pumpkin",
+  "snake",
+  "bright_twinkle",
+  "snow",
+  "equalizer_bars",
+  "matrix_rain",
+]);
+
+export function isPixelArtPreset(preset) {
+  return PIXEL_ART_PRESETS.has(String(preset || ""));
+}
+
+const _imgDataCache = new WeakMap();
+
+function _renderSeamlessSquare(canvas, preset, params, phase, res) {
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
-  const w = canvas.width;
-  const h = canvas.height;
-  ctx.fillStyle = "#080612";
-  ctx.fillRect(0, 0, w, h);
 
-  const cellW = w / gridSize;
-  const cellH = h / gridSize;
-  const pad = Math.max(0.6, cellW * 0.12);
+  if (canvas.width !== res || canvas.height !== res) {
+    canvas.width = res;
+    canvas.height = res;
+    _imgDataCache.delete(canvas);
+  }
+  const desiredRender = isPixelArtPreset(preset) ? "pixelated" : "auto";
+  if (canvas.style.imageRendering !== desiredRender) {
+    canvas.style.imageRendering = desiredRender;
+  }
+
+  let imgData = _imgDataCache.get(canvas);
+  if (!imgData || imgData.width !== res || imgData.height !== res) {
+    imgData = ctx.createImageData(res, res);
+    _imgDataCache.set(canvas, imgData);
+  }
+  const data = imgData.data;
 
   let idx = 0;
-  for (let gy = 0; gy < gridSize; gy++) {
-    const ny = 1 - (gy + 0.5) / gridSize;
-    for (let gx = 0; gx < gridSize; gx++) {
-      const nx = (gx + 0.5) / gridSize;
+  let off = 0;
+  for (let gy = 0; gy < res; gy++) {
+    const ny = 1 - (gy + 0.5) / res;
+    for (let gx = 0; gx < res; gx++) {
+      const nx = (gx + 0.5) / res;
       const [r, g, b] = computeEffectColor(preset, idx++, nx, ny, 0.5, true, phase, params);
-      ctx.fillStyle = `rgb(${r},${g},${b})`;
-      ctx.fillRect(gx * cellW + pad, gy * cellH + pad, cellW - pad * 2, cellH - pad * 2);
+      data[off++] = r;
+      data[off++] = g;
+      data[off++] = b;
+      data[off++] = 255;
     }
   }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+/**
+ * Draw a seamless edge-to-edge animated 1:1 square gallery tile (no grid lines or gaps).
+ */
+export function renderTileFrame(canvas, preset, params, phase, gridSize = 0) {
+  const res = gridSize || (isPixelArtPreset(preset) ? 16 : 32);
+  _renderSeamlessSquare(canvas, preset, params, phase, res);
+}
+
+/**
+ * Draw a high-resolution seamless 1:1 square preview matching the Twinkly mobile app.
+ */
+export function renderSquarePreview(canvas, preset, params, phase) {
+  const res = isPixelArtPreset(preset) ? 32 : 64;
+  _renderSeamlessSquare(canvas, preset, params, phase, res);
 }
