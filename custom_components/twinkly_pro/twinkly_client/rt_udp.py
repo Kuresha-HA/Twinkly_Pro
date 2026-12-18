@@ -13,8 +13,8 @@ from .models import DeviceCapabilities
 from .movie_encoder import (
     MAX_FPS,
     MIN_FPS,
-    _normalize_coordinates,
     generate_effect_frame,
+    map_coordinates,
     validate_effect_params,
 )
 
@@ -201,7 +201,10 @@ class TwinklyRealtimeStreamer:
                 gestalt = await self.client.get_gestalt()
                 caps = DeviceCapabilities.from_gestalt(gestalt)
                 layout = await self.client.get_layout()
-                norm_coords = _normalize_coordinates(layout.coordinates)
+                norm_coords = map_coordinates(
+                    layout.coordinates,
+                    fit_mode=str(clean_params.get("fit_mode", "stretch")),
+                )
 
                 self.active_preset = preset
                 self.active_params = clean_params
@@ -229,7 +232,7 @@ class TwinklyRealtimeStreamer:
     async def _stream_loop(
         self,
         preset: str,
-        norm_coords: list[tuple[float, float, float]],
+        norm_coords: list[tuple[float, float, float, bool]],
         bytes_per_led: int,
         fps: int,
         params: dict[str, Any],

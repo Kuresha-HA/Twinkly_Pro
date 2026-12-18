@@ -406,6 +406,80 @@ class DeviceLayout:
         return coords
 
 
+KNOWN_MUSIC_MOODS: dict[int, tuple[str, str]] = {
+    0: ("Dance", "🕺"),
+    1: ("Classic", "🎻"),
+    2: ("Ambient", "🌺"),
+    3: ("Party", "🎉"),
+    4: ("Electronic", "⚡"),
+    5: ("Jazz", "🎷"),
+    6: ("Rock", "🎸"),
+}
+
+# Known Twinkly Music driver labels (ordered fallback names for Gen II UUID lists when firmware omits names)
+KNOWN_MUSIC_DRIVER_NAMES: dict[str, str] = {
+    "00000000-0000-0000-0000-000000000001": "BPM Hue",
+    "00000000-0000-0000-0000-000000000002": "VU Freq",
+    "00000000-0000-0000-0000-000000000003": "VU Meter",
+    "00000000-0000-0000-0000-000000000004": "Psychedelica",
+    "00000000-0000-0000-0000-000000000005": "Red Vertigo",
+    "00000000-0000-0000-0000-000000000006": "Dancing Bands",
+    "00000000-0000-0000-0000-000000000007": "Diamond",
+    "00000000-0000-0000-0000-000000000008": "Clockwork",
+    "00000000-0000-0000-0000-000000000009": "Sipario",
+    "00000000-0000-0000-0000-00000000000a": "Elevation",
+    "00000000-0000-0000-0000-00000000000b": "Fireworks",
+    "00000000-0000-0000-0000-00000000000c": "Rainbow",
+}
+
+_DEFAULT_MUSIC_DRIVER_LABELS: tuple[str, ...] = (
+    "BPM Hue",
+    "VU Freq",
+    "VU Meter",
+    "Psychedelica",
+    "Red Vertigo",
+    "Dancing Bands",
+    "Diamond",
+    "Clockwork",
+    "Sipario",
+    "Elevation",
+    "Fireworks",
+    "Rainbow",
+)
+
+
+@dataclass(slots=True)
+class DeviceTimer:
+    """Hardware on/off schedule from /xled/v1/timer (seconds since midnight, -1 = disabled)."""
+
+    time_now: int = 0
+    time_on: int = -1
+    time_off: int = -1
+
+    @property
+    def enabled(self) -> bool:
+        """Return True if either ON or OFF timer is configured."""
+        return self.time_on >= 0 or self.time_off >= 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize timer state for UI / WebSocket responses."""
+        return {
+            "enabled": self.enabled,
+            "time_now": self.time_now,
+            "time_on": self.time_on,
+            "time_off": self.time_off,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DeviceTimer:
+        """Parse DeviceTimer from /xled/v1/timer response."""
+        return cls(
+            time_now=max(0, min(86399, _safe_int(data.get("time_now"), 0))),
+            time_on=_safe_int(data.get("time_on"), -1),
+            time_off=_safe_int(data.get("time_off"), -1),
+        )
+
+
 @dataclass(slots=True)
 class MusicDriver:
     """Music reactive driver / preset on the controller."""
@@ -417,16 +491,56 @@ class MusicDriver:
 
     @classmethod
     def from_dict(cls, idx: int, data: dict[str, Any]) -> MusicDriver:
-        """Parse MusicDriver from /xled/v1/music/drivers."""
+        """Parse MusicDriver from /xled/v1/music/drivers entry dict."""
         uid = str(data.get("unique_id") or f"driver_{idx}")
-        driver_id = _safe_int(data.get("id"), idx)
-        name = str(data.get("name") or f"Music Preset #{driver_id + 1}")
+        driver_id = _safe_int(data.get("id", data.get("handle")), idx)
+        raw_name = data.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            name = raw_name.strip()
+        else:
+            name = KNOWN_MUSIC_DRIVER_NAMES.get(
+                uid.lower(),
+                f"Driver #{driver_id + 1}",
+            )
         return cls(
             id=driver_id,
             unique_id=uid,
             name=name,
             effect_index=_safe_int(data.get("effect_index"), idx),
         )
+
+
+@dataclass(slots=True)
+class MusicDriverSet:
+    """Music Mood / Driver Set from /xled/v1/music/drivers/sets."""
+
+    id: int
+    name: str
+    icon: str
+    driver_uids: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize MusicDriverSet for WebSocket / UI responses."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "icon": self.icon,
+            "driver_uids": list(self.driver_uids),
+            "count": len(self.driver_uids),
+        }
+
+    @classmethod
+    def from_dict(cls, idx: int, data: dict[str, Any]) -> MusicDriverSet:
+        """Parse MusicDriverSet from driversets item dict."""
+        set_id = _safe_int(data.get("id"), idx)
+        default_name, default_icon = KNOWN_MUSIC_MOODS.get(
+            set_id, (f"Mood #{set_id + 1}", "🎵")
+        )
+        raw_name = data.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else default_name
+        raw_uids = data.get("unique_ids") or data.get("drivers") or []
+        uids = [str(u) for u in raw_uids if u] if isinstance(raw_uids, list) else []
+        return cls(id=set_id, name=name, icon=default_icon, driver_uids=uids)
 
 
 @dataclass(slots=True)
@@ -439,7 +553,9 @@ class MusicState:
     auto_mode: str = "off"
     current_driver_id: int | None = None
     current_driver_unique_id: str = ""
+    current_driverset_id: int | None = None
     drivers: list[MusicDriver] = field(default_factory=list)
+    driversets: list[MusicDriverSet] = field(default_factory=list)
     sensitivity: int = 75  # 0..100
 
     @classmethod
@@ -448,25 +564,88 @@ class MusicState:
         enabled_data: dict[str, Any] | None = None,
         drivers_data: dict[str, Any] | None = None,
         current_driver_data: dict[str, Any] | None = None,
+        driversets_data: dict[str, Any] | None = None,
+        current_driverset_data: dict[str, Any] | None = None,
     ) -> MusicState:
-        """Parse MusicState from music API responses."""
+        """Parse MusicState from music API responses (supports both dict drivers and Gen II unique_ids)."""
         enabled = bool((enabled_data or {}).get("enabled", False))
         active = bool((enabled_data or {}).get("active", enabled))
         mode = str((enabled_data or {}).get("mode") or "manual")
         auto_mode = str((enabled_data or {}).get("auto_mode") or "off")
 
         drivers: list[MusicDriver] = []
-        if drivers_data and isinstance(drivers_data.get("drivers"), list):
-            for idx, item in enumerate(drivers_data["drivers"]):
-                if isinstance(item, dict):
-                    drivers.append(MusicDriver.from_dict(idx, item))
+        if drivers_data:
+            raw_drivers = drivers_data.get("drivers")
+            raw_uids = drivers_data.get("unique_ids")
+            if isinstance(raw_drivers, list) and raw_drivers:
+                for idx, item in enumerate(raw_drivers):
+                    if isinstance(item, dict):
+                        drivers.append(MusicDriver.from_dict(idx, item))
+                    elif isinstance(item, str) and item.strip():
+                        uid = item.strip()
+                        label = KNOWN_MUSIC_DRIVER_NAMES.get(
+                            uid.lower(),
+                            _DEFAULT_MUSIC_DRIVER_LABELS[idx]
+                            if idx < len(_DEFAULT_MUSIC_DRIVER_LABELS)
+                            else f"Driver #{idx + 1}",
+                        )
+                        drivers.append(
+                            MusicDriver(id=idx, unique_id=uid, name=label, effect_index=idx)
+                        )
+            elif isinstance(raw_uids, list) and raw_uids:
+                for idx, raw_uid in enumerate(raw_uids):
+                    if not raw_uid:
+                        continue
+                    uid = str(raw_uid).strip()
+                    lower_uid = uid.lower()
+                    if lower_uid in KNOWN_MUSIC_DRIVER_NAMES:
+                        label = KNOWN_MUSIC_DRIVER_NAMES[lower_uid]
+                    elif idx < len(_DEFAULT_MUSIC_DRIVER_LABELS):
+                        label = _DEFAULT_MUSIC_DRIVER_LABELS[idx]
+                    else:
+                        suffix = uid[-4:] if len(uid) >= 4 else uid
+                        label = f"Driver #{idx + 1} ({suffix})"
+                    drivers.append(
+                        MusicDriver(id=idx, unique_id=uid, name=label, effect_index=idx)
+                    )
+
+        driversets: list[MusicDriverSet] = []
+        curr_set_id: int | None = None
+        if driversets_data:
+            raw_sets = driversets_data.get("driversets")
+            if isinstance(raw_sets, list):
+                for idx, s_item in enumerate(raw_sets):
+                    if isinstance(s_item, dict):
+                        driversets.append(MusicDriverSet.from_dict(idx, s_item))
+            if driversets_data.get("current") is not None:
+                curr_set_id = _safe_int(driversets_data["current"], 0)
+
+        if current_driverset_data:
+            if current_driverset_data.get("driverset_id") is not None:
+                curr_set_id = _safe_int(current_driverset_data["driverset_id"], 0)
+            elif current_driverset_data.get("id") is not None:
+                curr_set_id = _safe_int(current_driverset_data["id"], 0)
 
         curr_id: int | None = None
         curr_uid = ""
         if current_driver_data:
-            if current_driver_data.get("id") is not None:
-                curr_id = _safe_int(current_driver_data["id"], 0)
-            curr_uid = str(current_driver_data.get("unique_id") or "")
+            raw_id = current_driver_data.get("id", current_driver_data.get("handle"))
+            if raw_id is not None:
+                curr_id = _safe_int(raw_id, 0)
+            curr_uid = str(current_driver_data.get("unique_id") or "").strip()
+
+        # Resolve current_driver_id by unique_id if firmware returned only unique_id
+        if curr_id is None and curr_uid and drivers:
+            for drv in drivers:
+                if drv.unique_id.lower() == curr_uid.lower():
+                    curr_id = drv.id
+                    break
+        # Resolve current_driver_unique_id if firmware returned only id/handle
+        if not curr_uid and curr_id is not None and drivers:
+            for drv in drivers:
+                if drv.id == curr_id:
+                    curr_uid = drv.unique_id
+                    break
 
         return cls(
             enabled=enabled,
@@ -475,7 +654,9 @@ class MusicState:
             auto_mode=auto_mode,
             current_driver_id=curr_id,
             current_driver_unique_id=curr_uid,
+            current_driverset_id=curr_set_id,
             drivers=drivers,
+            driversets=driversets,
         )
 
 
@@ -621,6 +802,7 @@ class TwinklyDeviceSnapshot:
     movies: MoviesState = field(default_factory=MoviesState)
     playlist: PlaylistState = field(default_factory=PlaylistState)
     music: MusicState = field(default_factory=MusicState)
+    timer: DeviceTimer = field(default_factory=DeviceTimer)
     layout: DeviceLayout = field(default_factory=DeviceLayout)
     capabilities: DeviceCapabilities = field(default_factory=DeviceCapabilities)
     online: bool = True

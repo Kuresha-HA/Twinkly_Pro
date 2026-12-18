@@ -165,3 +165,50 @@ configure_sync_group:
       required: false
       selector:
         object:
+    compat_mode:
+      name: Group Compatibility Mode
+      description: Enable sync compatibility mode for mixed controller generations.
+      required: false
+      default: false
+      selector:
+        boolean:
+
+apply_scene:
+  name: Apply Installation Scene
+  description: Apply a preset scene ('all_on', 'all_off') or a saved Twinkly Studio scene across all configured devices.
+  fields:
+    scene_id:
+      name: Scene ID
+      description: "'all_on', 'all_off', or a custom scene ID created in Twinkly Studio."
+      required: true
+      selector:
+        text:
+
+delete_all_effects:
+  name: Delete All Effects from Device / Group
+  description: Clear playlist and delete all stored movies from a Twinkly controller (and optionally its entire sync group).
+  fields:
+    entry_id:
+      name: Config Entry ID
+      required: false
+      selector:
+        text:
+    include_group:
+      name: Include Entire Sync Group
+      description: If true, delete effects on the Master and all online Slave controllers in the group.
+      required: false
+      default: false
+      selector:
+        boolean:
+
+sync_cloud_catalog:
+  name: Sync Twinkly Cloud Effects Catalog
+  description: Refresh effects catalog from Twinkly Cloud using the saved Bearer token and optionally pre-compile movies into local cache.
+  fields:
+    precompile:
+      name: Pre-compile to Disk Cache
+      description: Compile newly synced cloud effects in all 3 fit modes (cover, contain, stretch).
+      required: false
+      default: false
+      selector:
+        boolean:

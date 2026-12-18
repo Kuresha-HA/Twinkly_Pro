@@ -917,5 +917,334 @@ def test_discovery_ip_validation() -> None:
     assert proto.found_hosts == {"192.168.1.145": "Tree"}
 
 
+@pytest.mark.asyncio
+async def test_music_drivers_unique_ids_sets_and_controls() -> None:
+    """Verify Gen II /xled/v1/music/drivers (unique_ids), driversets, auto mode, and next."""
+    received: dict[str, Any] = {}
+
+    async def handle_login(request: web.Request) -> web.Response:
+        return web.json_response({"code": 1000, "authentication_token": base64.b64encode(b"12345678").decode()})
+
+    async def handle_verify(request: web.Request) -> web.Response:
+        return web.json_response({"code": 1000})
+
+    async def handle_music_enabled(request: web.Request) -> web.Response:
+        if request.method == "POST":
+            received["enabled"] = await request.json()
+            return web.json_response({"code": 1000})
+        return web.json_response({"code": 1000, "enabled": 1, "active": 1, "mode": "auto", "auto_mode": "on"})
+
+    async def handle_music_drivers(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "code": 1000,
+                "drivers_number": 3,
+                "unique_ids": [
+                    "00000000-0000-0000-0000-000000000001",
+                    "00000000-0000-0000-0000-000000000002",
+                    "11111111-2222-3333-4444-55555555abcd",
+                ],
+            }
+        )
+
+    async def handle_music_driver_current(request: web.Request) -> web.Response:
+        if request.method == "POST":
+            received["driver"] = await request.json()
+            return web.json_response({"code": 1000})
+        return web.json_response({"code": 1000, "unique_id": "00000000-0000-0000-0000-000000000002"})
+
+    async def handle_music_sets(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "code": 1000,
+                "current": 1,
+                "count": 2,
+                "driversets": [
+                    {"id": 0, "count": 2, "unique_ids": ["00000000-0000-0000-0000-000000000001"]},
+                    {"id": 1, "count": 1, "unique_ids": ["00000000-0000-0000-0000-000000000002"]},
+                ],
+            }
+        )
+
+    async def handle_music_sets_current(request: web.Request) -> web.Response:
+        if request.method == "POST":
+            received["driverset"] = await request.json()
+            return web.json_response({"code": 1000})
+        return web.json_response({"code": 1000, "driverset_id": 1})
+
+    async def handle_music_next(request: web.Request) -> web.Response:
+        received["next"] = True
+        return web.json_response({"code": 1000})
+
+    async def handle_mode(request: web.Request) -> web.Response:
+        return web.json_response({"code": 1000, "mode": "music"})
+
+    app = web.Application()
+    app.router.add_post("/xled/v1/login", handle_login)
+    app.router.add_post("/xled/v1/verify", handle_verify)
+    app.router.add_get("/xled/v1/music/enabled", handle_music_enabled)
+    app.router.add_post("/xled/v1/music/enabled", handle_music_enabled)
+    app.router.add_get("/xled/v1/music/drivers", handle_music_drivers)
+    app.router.add_get("/xled/v1/music/drivers/current", handle_music_driver_current)
+    app.router.add_post("/xled/v1/music/drivers/current", handle_music_driver_current)
+    app.router.add_get("/xled/v1/music/drivers/sets", handle_music_sets)
+    app.router.add_get("/xled/v1/music/drivers/sets/current", handle_music_sets_current)
+    app.router.add_post("/xled/v1/music/drivers/sets/current", handle_music_sets_current)
+    app.router.add_post("/xled/v1/music/drivers/next", handle_music_next)
+    app.router.add_post("/xled/v1/led/mode", handle_mode)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    try:
+        client = TwinklyClient("127.0.0.1", port=port)
+        state = await client.get_music_state(require_online=True)
+        assert len(state.drivers) == 3
+        assert state.drivers[0].name == "BPM Hue"
+        assert state.drivers[1].name == "VU Freq"
+        assert state.current_driver_id == 1
+        assert state.current_driverset_id == 1
+        assert len(state.driversets) == 2
+        assert state.driversets[0].name == "Dance"
+        assert state.driversets[1].name == "Classic"
+
+        await client.set_music_driverset(0)
+        assert received["driverset"] == {"driverset_id": 0}
+        await client.set_music_auto_mode(True)
+        assert received["enabled"]["mode"] == "auto"
+        await client.next_music_driver()
+        assert received["next"] is True
+        await client.close()
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_hardware_timer_get_and_set() -> None:
+    """Verify /xled/v1/timer GET/POST parsing and disabled state."""
+    stored: dict[str, Any] = {"code": 1000, "time_now": 3600, "time_on": -1, "time_off": -1}
+
+    async def handle_login(request: web.Request) -> web.Response:
+        return web.json_response({"code": 1000, "authentication_token": base64.b64encode(b"abcdefgh").decode()})
+
+    async def handle_verify(request: web.Request) -> web.Response:
+        return web.json_response({"code": 1000})
+
+    async def handle_timer(request: web.Request) -> web.Response:
+        if request.method == "POST":
+            body = await request.json()
+            stored.update(body)
+            return web.json_response({"code": 1000})
+        return web.json_response(stored)
+
+    app = web.Application()
+    app.router.add_post("/xled/v1/login", handle_login)
+    app.router.add_post("/xled/v1/verify", handle_verify)
+    app.router.add_get("/xled/v1/timer", handle_timer)
+    app.router.add_post("/xled/v1/timer", handle_timer)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    try:
+        client = TwinklyClient("127.0.0.1", port=port)
+        t0 = await client.get_timer()
+        assert t0.enabled is False
+        assert t0.time_on == -1
+
+        await client.set_timer(time_on=18 * 3600, time_off=23 * 3600, time_now=12 * 3600)
+        t1 = await client.get_timer()
+        assert t1.enabled is True
+        assert t1.time_on == 64800
+        assert t1.time_off == 82800
+        assert t1.time_now == 43200
+        await client.close()
+    finally:
+        await runner.cleanup()
+
+
+def test_three_fit_modes_and_contain_air_borders() -> None:
+    """Verify cover, contain (dark air borders outside [0,1]), and stretch coordinate mapping."""
+    from custom_components.twinkly_pro.twinkly_client import (
+        compile_2d_grid_movie,
+        generate_effect_frame,
+        map_coordinates,
+    )
+
+    # Tall rectangular curtain: width=1.0, height=3.0 (aspect 1:3)
+    coords = [
+        LedCoordinate(x=0.0, y=0.0),
+        LedCoordinate(x=1.0, y=0.0),
+        LedCoordinate(x=0.5, y=1.5),
+        LedCoordinate(x=0.0, y=3.0),
+        LedCoordinate(x=1.0, y=3.0),
+    ]
+    stretch = map_coordinates(coords, "stretch")
+    assert all(m[3] for m in stretch)
+    assert stretch[0][1] == pytest.approx(0.0)
+    assert stretch[3][1] == pytest.approx(1.0)
+
+    cover = map_coordinates(coords, "cover")
+    assert all(m[3] for m in cover)
+    assert cover[0][1] == pytest.approx(0.0)
+    assert cover[3][1] == pytest.approx(1.0)
+
+    contain = map_coordinates(coords, "contain")
+    # Center LED is inside square [0,1], top/bottom edges are "air" (out of bounds)
+    assert contain[2][3] is True
+    assert contain[0][3] is False
+    assert contain[3][3] is False
+
+    frame = generate_effect_frame("rainbow_wave", contain, phase=0.2, bytes_per_led=3)
+    assert frame[0:3] == b"\x00\x00\x00"  # bottom air pixel is unlit
+    assert frame[6:9] != b"\x00\x00\x00"  # center pixel is lit
+    assert frame[9:12] == b"\x00\x00\x00"  # top air pixel is unlit
+
+    # 2D grid projection honors contain borders too
+    grid = [[(255, 0, 0), (255, 0, 0)], [(0, 0, 255), (0, 0, 255)]]
+    raw, frames, uid = compile_2d_grid_movie([grid], coords, fps=20, fit_mode="contain")
+    assert frames == 1
+    assert len(raw) == 5 * 3
+    assert raw[0:3] == b"\x00\x00\x00"
+    assert len(uid) == 36
+
+
+def test_all_36_presets_compile_cleanly() -> None:
+    """Verify every single preset in KNOWN_PRESETS (36 total) compiles without errors."""
+    from custom_components.twinkly_pro.twinkly_client import KNOWN_PRESETS
+
+    assert len(KNOWN_PRESETS) == 36
+    coords = DeviceLayout.create_default_tree_coordinates(32)
+    for preset in sorted(KNOWN_PRESETS):
+        raw, frames, uid = compile_procedural_movie(
+            preset=preset,
+            coordinates=coords,
+            duration_seconds=1.0,
+            fps=10,
+            bytes_per_led=3,
+            fit_mode="cover",
+        )
+        assert frames == 10
+        assert len(raw) == 10 * 32 * 3
+        assert len(uid) == 36
+
+
+def test_movie_cache_persistence_all_modes_and_lru(tmp_path: Any) -> None:
+    """Verify TwinklyMovieCache persists to disk, caches all 3 fit modes, and evicts LRU."""
+    from custom_components.twinkly_pro.twinkly_client import TwinklyMovieCache
+
+    cache = TwinklyMovieCache(tmp_path, max_bytes=1024 * 1024)
+    coords = DeviceLayout.create_default_tree_coordinates(20)
+    results = cache.compile_and_cache_all_modes(
+        mac="aa:bb:cc:dd:ee:ff",
+        coordinates=coords,
+        bytes_per_led=3,
+        color_profile="RGB",
+        effect_id="gallery_snow",
+        preset="snow",
+        fps=10,
+        duration=1.0,
+        params={"speed": 1.0, "scale": 1.0},
+    )
+    assert set(results.keys()) == {"cover", "contain", "stretch"}
+
+    # Re-open cache from disk and verify persistence + index listing
+    reloaded = TwinklyMovieCache(tmp_path, max_bytes=1024 * 1024)
+    lh_entry = reloaded.get(results["stretch"].key)
+    assert lh_entry is not None
+    assert lh_entry.raw_bytes == results["stretch"].raw_bytes
+    assert reloaded.stats()["entries"] == 3
+
+    listed = reloaded.list_cached_effect_keys(
+        "aa:bb:cc:dd:ee:ff", results["stretch"].metadata["layout_hash"]
+    )
+    assert listed == {"gallery_snow": ["contain", "cover", "stretch"]}
+
+    # Verify LRU eviction removes oldest items when exceeding max_bytes (1 MB minimum)
+    tiny_cache = TwinklyMovieCache(tmp_path / "lru", max_bytes=1024 * 1024)
+    blob = b"\x01" * (600 * 1024)
+    tiny_cache.put("k1", blob, 10, 10, "u1", {"mac": "aa"})
+    tiny_cache.put("k2", blob, 10, 10, "u2", {"mac": "aa"})
+    assert tiny_cache.get("k1") is None
+    assert tiny_cache.get("k2") is not None
+
+
+@pytest.mark.asyncio
+async def test_cloud_effects_catalog_sync_and_packs() -> None:
+    """Verify TwinklyCloudClient.fetch_cloud_effects_catalog() normalizes cloud responses."""
+    from custom_components.twinkly_pro.twinkly_client import (
+        ALL_GALLERY_TAGS,
+        CURATED_EFFECT_PACKS,
+    )
+
+    assert len(CURATED_EFFECT_PACKS) >= 8
+    assert len(CURATED_GALLERY_TEMPLATES) >= 35
+    assert len(ALL_GALLERY_TAGS) >= 15
+
+    async def handle_effects(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "effects": [
+                    {
+                        "id": "abc123",
+                        "name": "Winter Blizzard",
+                        "tags": ["Christmas", "Ambience"],
+                        "preview_url": "https://cdn.example.com/blizzard.gif",
+                        "created_at": "2025-12-01T10:00:00Z",
+                    }
+                ]
+            }
+        )
+
+    async def handle_packs(request: web.Request) -> web.Response:
+        return web.json_response(
+            {"packs": [{"id": "p1", "name": "Holiday Bundle", "effect_ids": ["abc123"]}]}
+        )
+
+    async def handle_404(request: web.Request) -> web.Response:
+        return web.Response(status=404)
+
+    app = web.Application()
+    app.router.add_get("/v2/effects", handle_effects)
+    app.router.add_get("/v2/effects/packs", handle_packs)
+    app.router.add_get("/v2/packs", handle_404)
+    app.router.add_get("/v2/movies", handle_404)
+    app.router.add_get("/v2/users/me/effects", handle_404)
+    app.router.add_get("/v2/users/me/movies", handle_404)
+    app.router.add_get("/v2/scenes", handle_404)
+    app.router.add_get("/v2/objects", handle_404)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    import custom_components.twinkly_pro.twinkly_client.cloud as cloud_mod
+    old_base = cloud_mod.TWINKLY_CLOUD_BASE
+    cloud_mod.TWINKLY_CLOUD_BASE = f"http://127.0.0.1:{port}/v2"
+    try:
+        cloud = TwinklyCloudClient()
+        cloud.set_token("fake-bearer-token")
+        res = await cloud.fetch_cloud_effects_catalog()
+        assert res["authenticated"] is True
+        assert len(res["cloud_effects"]) == 1
+        assert res["cloud_effects"][0]["id"] == "cloud_abc123"
+        assert res["cloud_effects"][0]["preset"] == "snow"
+        assert len(res["cloud_packs"]) == 1
+        assert res["cloud_packs"][0]["id"] == "cloud_pack_p1"
+        await cloud.close()
+    finally:
+        cloud_mod.TWINKLY_CLOUD_BASE = old_base
+        await runner.cleanup()
+
+
+
 
 

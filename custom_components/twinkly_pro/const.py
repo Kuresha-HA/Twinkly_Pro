@@ -6,7 +6,7 @@ from typing import Final
 
 DOMAIN: Final = "twinkly_pro"
 NAME: Final = "Twinkly Pro"
-VERSION: Final = "0.5.0"
+VERSION: Final = "0.6.0"
 
 # Configuration keys
 CONF_DEVICES: Final = "devices"
@@ -65,7 +65,17 @@ LED_PROFILE_RGB: Final = "RGB"
 LED_PROFILE_RGBW: Final = "RGBW"
 LED_PROFILE_AWW: Final = "AWW"
 
-# Built-in procedural effects for generator & RT streaming
+# Aspect / fit mapping modes (3 variants for every effect on any layout)
+FIT_MODE_COVER: Final = "cover"
+FIT_MODE_CONTAIN: Final = "contain"
+FIT_MODE_STRETCH: Final = "stretch"
+VALID_FIT_MODES: Final[tuple[str, ...]] = (
+    FIT_MODE_COVER,
+    FIT_MODE_CONTAIN,
+    FIT_MODE_STRETCH,
+)
+
+# Built-in procedural effects for generator, gallery & RT streaming (36 total: 28 visual + 8 music)
 EFFECT_RAINBOW_WAVE: Final = "rainbow_wave"
 EFFECT_GRADIENT_FLOW: Final = "gradient_flow"
 EFFECT_PLASMA_2D: Final = "plasma_2d"
@@ -76,6 +86,7 @@ EFFECT_MATRIX_RAIN: Final = "matrix_rain"
 EFFECT_AURORA_BOREALIS: Final = "aurora_borealis"
 
 BUILTIN_EFFECT_PRESETS: Final[dict[str, str]] = {
+    # Original 8 presets (kept unchanged for full backward compatibility)
     EFFECT_RAINBOW_WAVE: "Rainbow Wave (2D/3D)",
     EFFECT_GRADIENT_FLOW: "Gradient Flow",
     EFFECT_PLASMA_2D: "Cyber Plasma",
@@ -84,7 +95,48 @@ BUILTIN_EFFECT_PRESETS: Final[dict[str, str]] = {
     EFFECT_EQUALIZER_BARS: "Audio Equalizer Bars",
     EFFECT_MATRIX_RAIN: "Emerald Matrix Rain",
     EFFECT_AURORA_BOREALIS: "Aurora Borealis",
+    # 21 Visual / Gallery / Pack presets
+    "snow": "Falling Snow",
+    "snake": "Neon Snake Stripes",
+    "bright_twinkle": "Bright Twinkle",
+    "candy_cane": "Candy Cane Stripes",
+    "diagonal_stripes": "Diagonal Barber Stripes",
+    "frozen_ice": "Frozen Ice Crystals",
+    "glacier_waves": "Glacier Waves",
+    "christmas_tree": "Christmas Tree Glow",
+    "advent_candles": "Advent Candles",
+    "fireworks": "New Year Fireworks",
+    "confetti_party": "Confetti Party",
+    "halloween_pumpkin": "Halloween Pumpkin",
+    "ghost_wisp": "Ghost Wisp",
+    "ocean_caustics": "Ocean Caustics",
+    "lava_lamp": "Lava Lamp",
+    "neon_grid": "Cyber Neon Grid",
+    "pixel_heart": "Pixel Art Heart",
+    "pixel_arcade": "Pixel Arcade Invader",
+    "helix_3d": "3D Double Helix",
+    "vortex_3d": "3D Color Vortex",
+    "anniversary_gold": "10Years Gold Spark",
+    # 7 Additional 3rd-party Music / Audio-Reactive presets (LedFx & xled_plus inspired)
+    "music_bpm_pulse": "Music: BPM Hue Pulse",
+    "music_vu_center": "Music: Center VU Meter",
+    "music_frequency_waves": "Music: Frequency Waves",
+    "music_bass_ripples": "Music: Bass Ripples",
+    "music_psychedelica": "Music: Psychedelica",
+    "music_red_vertigo": "Music: Red Vertigo",
+    "music_dancing_bands": "Music: Dancing Bands",
 }
+
+MUSIC_PRESET_KEYS: Final[tuple[str, ...]] = (
+    EFFECT_EQUALIZER_BARS,
+    "music_bpm_pulse",
+    "music_vu_center",
+    "music_frequency_waves",
+    "music_bass_ripples",
+    "music_psychedelica",
+    "music_red_vertigo",
+    "music_dancing_bands",
+)
 
 # Services
 SERVICE_SET_MODE: Final = "set_mode"
@@ -93,6 +145,9 @@ SERVICE_SET_PLAYLIST: Final = "set_playlist"
 SERVICE_START_RT_EFFECT: Final = "start_rt_effect"
 SERVICE_STOP_RT_EFFECT: Final = "stop_rt_effect"
 SERVICE_CONFIGURE_SYNC_GROUP: Final = "configure_sync_group"
+SERVICE_APPLY_SCENE: Final = "apply_scene"
+SERVICE_DELETE_ALL_EFFECTS: Final = "delete_all_effects"
+SERVICE_SYNC_CLOUD_CATALOG: Final = "sync_cloud_catalog"
 
 # Panel configuration
 PANEL_URL_PATH: Final = "twinkly-pro"

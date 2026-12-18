@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify manifest.json and const.py match git tag
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = tag.lstrip("v")
+
+          manifest = json.loads(Path("custom_components/twinkly_pro/manifest.json").read_text(encoding="utf-8"))
+          m_ver = str(manifest.get("version", ""))
+
+          const_text = Path("custom_components/twinkly_pro/const.py").read_text(encoding="utf-8")
+          match = re.search(r'VERSION\s*:\s*Final\s*=\s*"([^"]+)"', const_text)
+          c_ver = match.group(1) if match else ""
+
+          print(f"Tag: {tag} -> expected={expected}, manifest={m_ver}, const={c_ver}")
+          if m_ver != expected or c_ver != expected:
+              print("ERROR: Version mismatch between tag, manifest.json, and const.py!", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-asyncio aiohttp
+
+      - name: Run unit tests
+        run: pytest -v
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

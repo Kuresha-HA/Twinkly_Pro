@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from datetime import datetime
 import logging
 import os
 import time
@@ -17,6 +18,7 @@ from .models import (
     DeviceCapabilities,
     DeviceColor,
     DeviceLayout,
+    DeviceTimer,
     GestaltInfo,
     LedCoordinate,
     MovieEntry,
@@ -87,6 +89,7 @@ class TwinklyClient:
         self._cached_movies: MoviesState = MoviesState()
         self._cached_playlist: PlaylistState = PlaylistState()
         self._cached_music: MusicState = MusicState()
+        self._cached_timer: DeviceTimer = DeviceTimer()
         self._last_catalog_refresh: float = 0.0
         self._catalog_refresh_interval: float = 60.0
         self._probed_features: dict[str, bool] = {}
@@ -758,12 +761,12 @@ class TwinklyClient:
         enabled_data: dict[str, Any] | None = None
         drivers_data: dict[str, Any] | None = None
         current_driver_data: dict[str, Any] | None = None
+        driversets_data: dict[str, Any] | None = None
+        current_driverset_data: dict[str, Any] | None = None
 
         try:
             enabled_data = await self._request("GET", "music/enabled")
         except (TwinklyConnectionError, TwinklyAuthError):
-            if require_online:
-                raise
             raise
         except TwinklyError as err:
             if not err.is_unsupported and require_online:
@@ -784,7 +787,23 @@ class TwinklyClient:
                 raise
 
         try:
+            driversets_data = await self._request("GET", "music/drivers/sets")
+            if driversets_data.get("code", 1000) == 1000:
+                self._probed_features["supports_music_reactive"] = True
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError:
+            pass
+
+        try:
             current_driver_data = await self._request("GET", "music/drivers/current")
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError:
+            pass
+
+        try:
+            current_driverset_data = await self._request("GET", "music/drivers/sets/current")
         except (TwinklyConnectionError, TwinklyAuthError):
             raise
         except TwinklyError:
@@ -794,6 +813,8 @@ class TwinklyClient:
             enabled_data=enabled_data,
             drivers_data=drivers_data,
             current_driver_data=current_driver_data,
+            driversets_data=driversets_data,
+            current_driverset_data=current_driverset_data,
         )
 
     async def set_music_enabled(self, enabled: bool = True) -> None:
@@ -826,8 +847,47 @@ class TwinklyClient:
             payload["id"] = int(driver_id)
             payload["handle"] = int(driver_id)
         await self._request("POST", "music/drivers/current", json_data=payload)
+        self._last_catalog_refresh = 0.0
         if activate_music_mode:
             await self.set_music_enabled(True)
+
+    async def set_music_driverset(
+        self,
+        driverset_id: int,
+        activate_music_mode: bool = True,
+    ) -> None:
+        """Select a music mood / driverset (e.g. Dance, Classic, Ambient)."""
+        await self._request(
+            "POST",
+            "music/drivers/sets/current",
+            json_data={"driverset_id": int(driverset_id)},
+        )
+        self._last_catalog_refresh = 0.0
+        if activate_music_mode:
+            await self.set_music_enabled(True)
+
+    async def set_music_auto_mode(self, enabled: bool = True) -> None:
+        """Enable or disable automatic/random music driver cycling."""
+        payload: dict[str, Any] = {
+            "enabled": 1,
+            "mode": "auto" if enabled else "manual",
+            "auto_mode": "on" if enabled else "off",
+        }
+        try:
+            await self._request("POST", "music/enabled", json_data=payload)
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if err.is_unsupported:
+                await self.set_music_enabled(True)
+                return
+            raise
+        self._last_catalog_refresh = 0.0
+
+    async def next_music_driver(self) -> None:
+        """Skip to the next music driver."""
+        await self._request("POST", "music/drivers/next", json_data={})
+        self._last_catalog_refresh = 0.0
 
     async def set_music_sensitivity(self, sensitivity: int) -> None:
         """Set microphone sensitivity (0..100%) on Twinkly Music dongle."""
@@ -843,6 +903,56 @@ class TwinklyClient:
         except TwinklyError as err:
             if not err.is_unsupported:
                 raise
+
+    # -------------------------------------------------------------------------
+    # Hardware schedule timer (/xled/v1/timer)
+    # -------------------------------------------------------------------------
+
+    async def get_timer(self) -> DeviceTimer:
+        """Fetch hardware on/off timer from /xled/v1/timer."""
+        try:
+            data = await self._request("GET", "timer")
+            if data.get("code", 1000) != 1000:
+                return DeviceTimer()
+            return DeviceTimer.from_dict(data)
+        except (TwinklyConnectionError, TwinklyAuthError):
+            raise
+        except TwinklyError as err:
+            if err.is_unsupported:
+                return DeviceTimer()
+            raise
+
+    async def set_timer(
+        self,
+        time_on: int,
+        time_off: int,
+        time_now: int | None = None,
+    ) -> None:
+        """Set hardware on/off timer (seconds since local midnight, or -1 to disable)."""
+        if time_now is None:
+            now_dt = datetime.now()
+            effective_now = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+        else:
+            effective_now = max(0, min(86399, int(time_now)))
+
+        def _norm_t(val: int) -> int:
+            iv = int(val)
+            if iv < 0:
+                return -1
+            return max(0, min(86399, iv))
+
+        payload = {
+            "time_now": effective_now,
+            "time_on": _norm_t(time_on),
+            "time_off": _norm_t(time_off),
+        }
+        await self._request("POST", "timer", json_data=payload)
+        self._cached_timer = DeviceTimer(
+            time_now=payload["time_now"],
+            time_on=payload["time_on"],
+            time_off=payload["time_off"],
+        )
+        self._last_catalog_refresh = 0.0
 
     # -------------------------------------------------------------------------
     # Full device snapshot for DataUpdateCoordinator
@@ -891,6 +1001,7 @@ class TwinklyClient:
                 sync,
                 movies,
                 music,
+                timer,
             ) = await asyncio.gather(
                 mode_task,
                 brightness_task,
@@ -898,11 +1009,13 @@ class TwinklyClient:
                 sync_task,
                 self.get_movies_state(),
                 self.get_music_state(),
+                self.get_timer(),
             )
             playlist = await self.get_playlist_state(movies=movies.movies)
             self._cached_movies = movies
             self._cached_music = music
             self._cached_playlist = playlist
+            self._cached_timer = timer
             self._last_catalog_refresh = now
         else:
             mode, brightness, color, sync = await asyncio.gather(
@@ -914,6 +1027,7 @@ class TwinklyClient:
             movies = self._cached_movies
             music = self._cached_music
             playlist = self._cached_playlist
+            timer = self._cached_timer
 
         layout = await self.get_layout(force_refresh=include_layout)
         caps = DeviceCapabilities.from_gestalt(gestalt, probed=self._probed_features)
@@ -929,6 +1043,7 @@ class TwinklyClient:
             movies=movies,
             playlist=playlist,
             music=music,
+            timer=timer,
             layout=layout,
             capabilities=caps,
             online=True,

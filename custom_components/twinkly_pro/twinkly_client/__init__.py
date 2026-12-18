@@ -1,4 +1,4 @@
-"""Twinkly XLED v1 client, LAN UDP discovery, Cloud sync, and procedural movie engine."""
+"""Twinkly XLED v1 client, LAN UDP discovery, Cloud sync, effect cache, and movie engine."""
 
 from .client import (
     TwinklyAuthError,
@@ -7,6 +7,8 @@ from .client import (
     TwinklyError,
 )
 from .cloud import (
+    ALL_GALLERY_TAGS,
+    CURATED_EFFECT_PACKS,
     CURATED_GALLERY_TEMPLATES,
     CloudAccountResult,
     TwinklyCloudClient,
@@ -17,16 +19,21 @@ from .discovery import (
     async_discover_twinkly_devices,
     async_probe_discovered_host,
 )
+from .effect_cache import CachedMovie, TwinklyMovieCache
 from .models import (
+    KNOWN_MUSIC_DRIVER_NAMES,
+    KNOWN_MUSIC_MOODS,
     DeviceBrightness,
     DeviceCapabilities,
     DeviceColor,
     DeviceLayout,
+    DeviceTimer,
     GestaltInfo,
     LedCoordinate,
     MovieEntry,
     MoviesState,
     MusicDriver,
+    MusicDriverSet,
     MusicState,
     PlaylistEntry,
     PlaylistState,
@@ -40,23 +47,34 @@ from .movie_encoder import (
     MAX_FRAMES,
     MIN_DURATION,
     MIN_FPS,
+    VALID_FIT_MODES,
+    compile_2d_grid_movie,
     compile_custom_frames_movie,
     compile_procedural_movie,
+    compute_layout_hash,
     generate_effect_frame,
+    map_coordinates,
+    normalize_fit_mode,
     validate_effect_params,
     validate_movie_timing,
 )
 from .rt_udp import TwinklyRealtimeStreamer
 
 __all__ = [
+    "ALL_GALLERY_TAGS",
+    "CURATED_EFFECT_PACKS",
     "CURATED_GALLERY_TEMPLATES",
+    "CachedMovie",
     "CloudAccountResult",
     "DeviceBrightness",
     "DeviceCapabilities",
     "DeviceColor",
     "DeviceLayout",
+    "DeviceTimer",
     "DiscoveredTwinklyDevice",
     "GestaltInfo",
+    "KNOWN_MUSIC_DRIVER_NAMES",
+    "KNOWN_MUSIC_MOODS",
     "KNOWN_PRESETS",
     "LedCoordinate",
     "MAX_DURATION",
@@ -67,6 +85,7 @@ __all__ = [
     "MovieEntry",
     "MoviesState",
     "MusicDriver",
+    "MusicDriverSet",
     "MusicState",
     "PlaylistEntry",
     "PlaylistState",
@@ -77,13 +96,19 @@ __all__ = [
     "TwinklyConnectionError",
     "TwinklyDeviceSnapshot",
     "TwinklyError",
+    "TwinklyMovieCache",
     "TwinklyRealtimeStreamer",
+    "VALID_FIT_MODES",
     "async_discover_lan_hosts",
     "async_discover_twinkly_devices",
     "async_probe_discovered_host",
+    "compile_2d_grid_movie",
     "compile_custom_frames_movie",
     "compile_procedural_movie",
+    "compute_layout_hash",
     "generate_effect_frame",
+    "map_coordinates",
+    "normalize_fit_mode",
     "validate_effect_params",
     "validate_movie_timing",
 ]

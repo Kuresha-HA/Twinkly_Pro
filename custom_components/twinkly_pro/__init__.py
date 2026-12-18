@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -14,24 +15,36 @@ from .const import (
     CONF_HOST,
     CONF_MAC,
     DOMAIN,
+    MUSIC_PRESET_KEYS,
     PANEL_ICON,
     PANEL_STATIC_PATH,
     PANEL_TITLE,
     PANEL_URL_PATH,
+    SERVICE_APPLY_SCENE,
     SERVICE_CONFIGURE_SYNC_GROUP,
+    SERVICE_DELETE_ALL_EFFECTS,
     SERVICE_SET_MODE,
     SERVICE_SET_PLAYLIST,
     SERVICE_START_RT_EFFECT,
     SERVICE_STOP_RT_EFFECT,
+    SERVICE_SYNC_CLOUD_CATALOG,
     SERVICE_UPLOAD_GENERATED_MOVIE,
+    VALID_FIT_MODES,
+    VERSION,
 )
 from .twinkly_client import (
+    ALL_GALLERY_TAGS,
+    CURATED_EFFECT_PACKS,
     CURATED_GALLERY_TEMPLATES,
     MAX_DURATION,
     MAX_FPS,
     MIN_DURATION,
     MIN_FPS,
     SyncInfo,
+    TwinklyCloudClient,
+    TwinklyMovieCache,
+    compute_layout_hash,
+    normalize_fit_mode,
     validate_effect_params,
 )
 
@@ -46,6 +59,9 @@ try:
     from homeassistant.components import panel_custom, websocket_api
     from homeassistant.components.http import StaticPathConfig
     from homeassistant.const import Platform
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+    from homeassistant.helpers.event import async_track_time_interval
+    from homeassistant.helpers.storage import Store
 
     PLATFORMS: list[Platform] = [
         Platform.LIGHT,
@@ -56,12 +72,315 @@ try:
     ]
     _HAS_HA = True
 except ImportError:
-    # Allows standalone unit testing of custom_components.twinkly_pro.twinkly_client
-    # without requiring the full Home Assistant core runtime installed.
     PLATFORMS = []
     _HAS_HA = False
 
 _LOGGER = logging.getLogger(__name__)
+_STORAGE_VERSION = 1
+_STUDIO_STORAGE_KEY = f"{DOMAIN}_studio"
+_CLOUD_AUTH_STORAGE_KEY = f"{DOMAIN}_cloud_auth"
+_MAX_USER_SCENES = 20
+_CLOUD_SYNC_INTERVAL = timedelta(hours=24)
+
+
+def _default_domain_data() -> dict[str, Any]:
+    return {
+        "coordinators": {},
+        "entry_coordinators": {},
+        "forwarded_entries": set(),
+        "panel_registered": False,
+        "ws_registered": False,
+        "stores_loaded": False,
+        "movie_cache": None,
+        "studio_store": None,
+        "cloud_auth_store": None,
+        "studio_data": {
+            "favorites": [],
+            "custom_effects": [],
+            "user_scenes": [],
+            "cloud_effects": [],
+            "cloud_packs": [],
+            "cloud_scenes": [],
+            "last_cloud_sync": "",
+            "cloud_diagnostics": {},
+        },
+        "cloud_auth": {
+            "email": "",
+            "token": "",
+        },
+        "cloud_sync_unsub": None,
+    }
+
+
+def _ensure_domain_data(hass: HomeAssistant) -> dict[str, Any]:
+    return hass.data.setdefault(DOMAIN, _default_domain_data())
+
+
+async def _async_ensure_stores_loaded(hass: HomeAssistant) -> dict[str, Any]:
+    """Lazily initialize persistent HA Stores and disk-backed movie cache."""
+    domain_data = _ensure_domain_data(hass)
+    if domain_data.get("stores_loaded"):
+        return domain_data
+
+    cache_dir = Path(hass.config.path(".storage", "twinkly_pro_cache"))
+    domain_data["movie_cache"] = TwinklyMovieCache(cache_dir)
+
+    studio_store = Store(hass, _STORAGE_VERSION, _STUDIO_STORAGE_KEY)
+    auth_store = Store(hass, _STORAGE_VERSION, _CLOUD_AUTH_STORAGE_KEY)
+    domain_data["studio_store"] = studio_store
+    domain_data["cloud_auth_store"] = auth_store
+
+    loaded_studio = await studio_store.async_load()
+    if isinstance(loaded_studio, dict):
+        domain_data["studio_data"].update(loaded_studio)
+
+    loaded_auth = await auth_store.async_load()
+    if isinstance(loaded_auth, dict):
+        domain_data["cloud_auth"]["email"] = str(loaded_auth.get("email") or "")
+        domain_data["cloud_auth"]["token"] = str(loaded_auth.get("token") or "")
+
+    domain_data["stores_loaded"] = True
+    return domain_data
+
+
+async def _async_save_studio_data(hass: HomeAssistant) -> None:
+    domain_data = _ensure_domain_data(hass)
+    store = domain_data.get("studio_store")
+    if store is not None:
+        await store.async_save(domain_data["studio_data"])
+
+
+async def _async_save_cloud_auth(hass: HomeAssistant) -> None:
+    domain_data = _ensure_domain_data(hass)
+    store = domain_data.get("cloud_auth_store")
+    if store is not None:
+        await store.async_save(domain_data["cloud_auth"])
+
+
+def _build_merged_gallery(domain_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Merge builtin curated templates, synced cloud effects, and user custom effects."""
+    studio = domain_data.get("studio_data", {})
+    custom_effects = studio.get("custom_effects") or []
+    cloud_effects = studio.get("cloud_effects") or []
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in (*custom_effects, *cloud_effects, *CURATED_GALLERY_TEMPLATES):
+        if not isinstance(item, dict):
+            continue
+        eid = str(item.get("id") or "")
+        if not eid or eid in seen:
+            continue
+        seen.add(eid)
+        merged.append(item)
+    return merged
+
+
+def _build_merged_packs(domain_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Merge cloud packs and curated built-in packs."""
+    studio = domain_data.get("studio_data", {})
+    cloud_packs = studio.get("cloud_packs") or []
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for pack in (*cloud_packs, *CURATED_EFFECT_PACKS):
+        if not isinstance(pack, dict):
+            continue
+        pid = str(pack.get("id") or "")
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        merged.append(pack)
+    return merged
+
+
+async def _async_run_cloud_sync(
+    hass: HomeAssistant,
+    email: str = "",
+    password: str = "",
+    precompile: bool = False,
+) -> dict[str, Any]:
+    """Authenticate (if credentials provided) and sync Twinkly Cloud effects catalog."""
+    domain_data = await _async_ensure_stores_loaded(hass)
+    auth_state = domain_data["cloud_auth"]
+    session = async_get_clientsession(hass)
+    cloud = TwinklyCloudClient(session=session)
+
+    logged_in = False
+    if email and password:
+        logged_in = await cloud.login(email, password)
+        if not logged_in:
+            raise ValueError("Не удалось войти в аккаунт Twinkly Cloud (проверьте email и пароль)")
+        auth_state["email"] = email.strip()
+        auth_state["token"] = cloud.token or ""
+        await _async_save_cloud_auth(hass)
+    elif auth_state.get("token"):
+        cloud.set_token(auth_state["token"])
+        logged_in = True
+    else:
+        return {
+            "authenticated": False,
+            "email": auth_state.get("email", ""),
+            "last_sync": domain_data["studio_data"].get("last_cloud_sync", ""),
+            "cloud_effects_count": len(domain_data["studio_data"].get("cloud_effects", [])),
+            "message": "Токен Twinkly Cloud не настроен. Войдите в аккаунт для синхронизации.",
+        }
+
+    result = await cloud.fetch_cloud_effects_catalog()
+    studio = domain_data["studio_data"]
+    studio["cloud_effects"] = result.get("cloud_effects", [])
+    studio["cloud_packs"] = result.get("cloud_packs", [])
+    studio["cloud_scenes"] = result.get("cloud_scenes", [])
+    studio["last_cloud_sync"] = result.get(
+        "synced_at", datetime.now(timezone.utc).isoformat()
+    )
+    studio["cloud_diagnostics"] = result.get("diagnostics", {})
+    await _async_save_studio_data(hass)
+
+    precompiled_count = 0
+    if precompile:
+        all_gallery = _build_merged_gallery(domain_data)
+        target_ids = [
+            str(e["id"])
+            for e in all_gallery
+            if e.get("source") == "cloud"
+        ]
+        if target_ids:
+            stats = await _async_precompile_effects(hass, effect_ids=target_ids)
+            precompiled_count = int(stats.get("compiled_variants", 0))
+
+    return {
+        "authenticated": bool(result.get("authenticated", logged_in)),
+        "email": auth_state.get("email", ""),
+        "last_sync": studio["last_cloud_sync"],
+        "cloud_effects_count": len(studio["cloud_effects"]),
+        "cloud_packs_count": len(studio["cloud_packs"]),
+        "cloud_scenes_count": len(studio["cloud_scenes"]),
+        "diagnostics": studio["cloud_diagnostics"],
+        "precompiled_variants": precompiled_count,
+    }
+
+
+async def _async_precompile_effects(
+    hass: HomeAssistant,
+    effect_ids: list[str] | None = None,
+    entry_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Pre-compile selected effects in all 3 fit modes (`cover`, `contain`, `stretch`) into disk cache."""
+    domain_data = await _async_ensure_stores_loaded(hass)
+    movie_cache: TwinklyMovieCache = domain_data["movie_cache"]
+    gallery = _build_merged_gallery(domain_data)
+    if effect_ids:
+        id_set = set(effect_ids)
+        selected_effects = [e for e in gallery if str(e.get("id")) in id_set]
+    else:
+        selected_effects = gallery
+
+    coordinators = _sync_active_coordinators(hass)
+    target_coords: list[TwinklyProCoordinator] = []
+    for eid, coord in coordinators.items():
+        if coord.is_music_dongle:
+            continue
+        if entry_ids and eid not in entry_ids:
+            continue
+        target_coords.append(coord)
+
+    compiled_variants = 0
+    for coord in target_coords:
+        snap = coord.data
+        if not snap or not snap.layout.coordinates:
+            continue
+        mac = snap.gestalt.mac or coord.coord_id
+        coords = snap.layout.coordinates
+        bpl = snap.gestalt.bytes_per_led or 3
+        profile = snap.gestalt.led_profile or "RGB"
+        for eff in selected_effects:
+            eff_id = str(eff.get("id") or "")
+            preset = str(eff.get("preset") or "rainbow_wave")
+            if preset not in BUILTIN_EFFECT_PRESETS:
+                preset = "rainbow_wave"
+            fps = int(eff.get("fps") or 20)
+            duration = float(eff.get("duration") or 6.0)
+            params = validate_effect_params(eff.get("params"))
+            res = await hass.async_add_executor_job(
+                movie_cache.compile_and_cache_all_modes,
+                mac,
+                coords,
+                bpl,
+                profile,
+                eff_id,
+                preset,
+                fps,
+                duration,
+                params,
+                VALID_FIT_MODES,
+            )
+            compiled_variants += len(res)
+
+    return {
+        "devices_processed": len(target_coords),
+        "effects_processed": len(selected_effects),
+        "compiled_variants": compiled_variants,
+        "cache_stats": movie_cache.stats(),
+    }
+
+
+async def _async_apply_scene_by_id(
+    hass: HomeAssistant, scene_id: str
+) -> dict[str, Any]:
+    """Apply a preset scene ('all_on', 'all_off') or a saved user installation scene."""
+    coordinators = _sync_active_coordinators(hass)
+    if scene_id == "all_off":
+        tasks = [
+            c.async_set_mode("off")
+            for c in coordinators.values()
+            if not c.is_music_dongle and c.data and c.data.online
+        ]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return {"scene_id": scene_id, "applied": len(tasks)}
+
+    if scene_id == "all_on":
+        tasks = [
+            c.async_set_mode("playlist" if (c.data and c.data.playlist.entries) else "movie")
+            for c in coordinators.values()
+            if not c.is_music_dongle and c.data and c.data.online
+        ]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return {"scene_id": scene_id, "applied": len(tasks)}
+
+    domain_data = await _async_ensure_stores_loaded(hass)
+    scenes = domain_data["studio_data"].get("user_scenes") or []
+    matched = next((s for s in scenes if str(s.get("id")) == scene_id), None)
+    if not matched:
+        raise ValueError(f"Scene '{scene_id}' not found")
+
+    applied = 0
+    for item in matched.get("devices") or []:
+        eid = str(item.get("entry_id") or "")
+        coord = coordinators.get(eid)
+        if not coord or coord.is_music_dongle or not coord.data or not coord.data.online:
+            continue
+        mode = str(item.get("mode") or "off")
+        bri = item.get("brightness")
+        try:
+            if bri is not None:
+                await coord.async_set_brightness(int(bri))
+            if mode == "color" and isinstance(item.get("color"), dict):
+                col = item["color"]
+                await coord.async_set_color(
+                    red=int(col.get("red", 255)),
+                    green=int(col.get("green", 255)),
+                    blue=int(col.get("blue", 255)),
+                    white=int(col["white"]) if col.get("white") is not None else None,
+                )
+            elif mode == "movie" and item.get("current_movie_id") is not None:
+                await coord.async_select_movie(int(item["current_movie_id"]))
+            else:
+                await coord.async_set_mode(mode)
+            applied += 1
+        except Exception as err:
+            _LOGGER.warning("Scene '%s' failed on %s: %s", scene_id, eid, err)
+    return {"scene_id": scene_id, "applied": applied}
 
 
 def _async_cleanup_unsupported_entities(
@@ -146,17 +465,8 @@ def _async_cleanup_unsupported_entities(
 def _sync_active_coordinators(
     hass: HomeAssistant,
 ) -> dict[str, TwinklyProCoordinator]:
-    """Rebuild hass.data[DOMAIN]['coordinators'] strictly from active ConfigEntries, purging any stale/orphaned devices."""
-    domain_data = hass.data.setdefault(
-        DOMAIN,
-        {
-            "coordinators": {},
-            "entry_coordinators": {},
-            "forwarded_entries": set(),
-            "panel_registered": False,
-            "ws_registered": False,
-        },
-    )
+    """Rebuild hass.data[DOMAIN]['coordinators'] strictly from active ConfigEntries."""
+    domain_data = _ensure_domain_data(hass)
     entry_coordinators: dict[str, list[TwinklyProCoordinator]] = (
         domain_data.setdefault("entry_coordinators", {})
     )
@@ -167,14 +477,12 @@ def _sync_active_coordinators(
     active_entries = hass.config_entries.async_entries(DOMAIN)
     active_entry_ids = {e.entry_id for e in active_entries}
 
-    # 1. Remove any entry_coordinators belonging to deleted/unloaded ConfigEntries
     for eid in list(entry_coordinators.keys()):
         if eid not in active_entry_ids:
             stale_list = entry_coordinators.pop(eid, [])
             for c in stale_list:
                 hass.async_create_task(c.async_shutdown())
 
-    # 2. Order active entries so multi-device entries take priority over redundant single-device entries
     ordered_entries = sorted(
         active_entries,
         key=lambda e: (
@@ -193,7 +501,6 @@ def _sync_active_coordinators(
                 fresh_coordinators[coord.coord_id] = coord
                 active_coord_objs.add(id(coord))
 
-    # 3. Shut down any orphaned coordinator objects left over from older versions (e.g. Curtain-Left / Curtain-Right)
     for old_coord in old_coordinators.values():
         if id(old_coord) not in active_coord_objs:
             hass.async_create_task(old_coord.async_shutdown())
@@ -222,16 +529,7 @@ def _resolve_coordinator(
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
     """Set up the Twinkly Pro integration domain."""
-    hass.data.setdefault(
-        DOMAIN,
-        {
-            "coordinators": {},
-            "entry_coordinators": {},
-            "forwarded_entries": set(),
-            "panel_registered": False,
-            "ws_registered": False,
-        },
-    )
+    _ensure_domain_data(hass)
     return True
 
 
@@ -240,26 +538,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from homeassistant.helpers import device_registry as dr
     from .coordinator import TwinklyProCoordinator
 
-    hass.data.setdefault(
-        DOMAIN,
-        {
-            "coordinators": {},
-            "entry_coordinators": {},
-            "forwarded_entries": set(),
-            "panel_registered": False,
-            "ws_registered": False,
-        },
-    )
-    hass.data[DOMAIN].setdefault("entry_coordinators", {})
-    forwarded_entries: set[str] = hass.data[DOMAIN].setdefault(
-        "forwarded_entries", set()
-    )
+    domain_data = await _async_ensure_stores_loaded(hass)
+    domain_data.setdefault("entry_coordinators", {})
+    forwarded_entries: set[str] = domain_data.setdefault("forwarded_entries", set())
 
     all_entries = hass.config_entries.async_entries(DOMAIN)
     raw_devices = entry.data.get(CONF_DEVICES)
     is_multi_entry = isinstance(raw_devices, list) and len(raw_devices) > 1
 
-    # Check if this is a redundant single-device entry whose MAC is already inside a multi-device entry
     if not is_multi_entry:
         single_mac = str(
             entry.data.get(CONF_MAC)
@@ -283,11 +569,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     if isinstance(d, dict) and d.get(CONF_MAC)
                 }
                 if single_mac and single_mac in other_macs:
-                    # Propagate IP if needed and auto-remove the duplicate single-device entry
                     if single_host:
                         for c in (
-                            hass.data[DOMAIN]
-                            .get("entry_coordinators", {})
+                            domain_data.get("entry_coordinators", {})
                             .get(other.entry_id, [])
                         ):
                             if c.coord_id.lower() == single_mac:
@@ -304,7 +588,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         device_configs = [dict(entry.data)]
 
-    # If this is a multi-device entry, also schedule removal of any existing duplicate single-device entries
     if is_multi_entry:
         multi_macs = {
             str(d.get(CONF_MAC, "")).lower()
@@ -357,10 +640,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         *(c.async_config_entry_first_refresh() for c in entry_coords)
     )
 
-    hass.data[DOMAIN]["entry_coordinators"][entry.entry_id] = entry_coords
+    domain_data["entry_coordinators"][entry.entry_id] = entry_coords
     _sync_active_coordinators(hass)
 
-    # Clean up any stale devices or unsupported entities in HA registries for this entry
     dev_reg = dr.async_get(hass)
     valid_macs = {c.coord_id.lower() for c in entry_coords}
     for dev_entry in list(dr.async_entries_for_config_entry(dev_reg, entry.entry_id)):
@@ -385,10 +667,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     forwarded_entries.add(entry.entry_id)
 
-    # Register services, WebSocket API, and Twinkly Studio web panel once
     _async_register_services(hass)
     _async_register_websocket_api(hass)
     await _async_register_studio_panel(hass)
+
+    # Schedule daily 24h cloud effects sync (once per HA instance)
+    if domain_data.get("cloud_sync_unsub") is None:
+
+        async def _daily_sync(_now: Any) -> None:
+            if domain_data.get("cloud_auth", {}).get("token"):
+                try:
+                    await _async_run_cloud_sync(hass, precompile=False)
+                except Exception as err:
+                    _LOGGER.debug("Scheduled Twinkly Cloud sync failed: %s", err)
+
+        domain_data["cloud_sync_unsub"] = async_track_time_interval(
+            hass, _daily_sync, _CLOUD_SYNC_INTERVAL
+        )
 
     return True
 
@@ -423,6 +718,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if e.entry_id != entry.entry_id
         ]
         if not remaining:
+            unsub = domain_data.pop("cloud_sync_unsub", None)
+            if callable(unsub):
+                unsub()
             for svc in (
                 SERVICE_SET_MODE,
                 SERVICE_UPLOAD_GENERATED_MOVIE,
@@ -430,6 +728,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 SERVICE_START_RT_EFFECT,
                 SERVICE_STOP_RT_EFFECT,
                 SERVICE_CONFIGURE_SYNC_GROUP,
+                SERVICE_APPLY_SCENE,
+                SERVICE_DELETE_ALL_EFFECTS,
+                SERVICE_SYNC_CLOUD_CATALOG,
             ):
                 if hass.services.has_service(DOMAIN, svc):
                     hass.services.async_remove(DOMAIN, svc)
@@ -456,6 +757,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         coord = _resolve_coordinator(hass, call.data.get("entry_id"))
         if not coord:
             return
+        fit_mode = normalize_fit_mode(call.data.get("fit_mode"), "stretch")
         params = validate_effect_params(
             {
                 "primary_color": call.data.get("primary_color", "#ff007f"),
@@ -463,6 +765,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 "tertiary_color": call.data.get("tertiary_color", "#7c00ff"),
                 "speed": call.data.get("speed", 1.0),
                 "scale": call.data.get("scale", 1.0),
+                "fit_mode": fit_mode,
             }
         )
         await coord.async_upload_generated_movie(
@@ -472,6 +775,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
             fps=int(call.data.get("fps", 20)),
             params=params,
             activate=True,
+            fit_mode=fit_mode,
         )
 
     async def handle_set_playlist(call: ServiceCall) -> None:
@@ -489,12 +793,14 @@ def _async_register_services(hass: HomeAssistant) -> None:
         coord = _resolve_coordinator(hass, call.data.get("entry_id"))
         if not coord:
             return
+        fit_mode = normalize_fit_mode(call.data.get("fit_mode"), "stretch")
         params = validate_effect_params(
             {
                 "primary_color": call.data.get("primary_color", "#ff007f"),
                 "secondary_color": call.data.get("secondary_color", "#00e5ff"),
                 "speed": call.data.get("speed", 1.0),
                 "scale": call.data.get("scale", 1.0),
+                "fit_mode": fit_mode,
             }
         )
         await coord.async_start_rt_effect(
@@ -511,7 +817,26 @@ def _async_register_services(hass: HomeAssistant) -> None:
     async def handle_configure_sync_group(call: ServiceCall) -> None:
         master_id = str(call.data["master_entry_id"])
         slave_ids = [str(x) for x in call.data.get("slave_entry_ids", [])]
-        await _async_configure_group_internal(hass, master_id, slave_ids)
+        compat_mode = 1 if call.data.get("compat_mode") else 0
+        await _async_configure_group_internal(
+            hass, master_id, slave_ids, compat_mode=compat_mode
+        )
+
+    async def handle_apply_scene(call: ServiceCall) -> None:
+        await _async_apply_scene_by_id(hass, str(call.data["scene_id"]))
+
+    async def handle_delete_all_effects(call: ServiceCall) -> None:
+        coord = _resolve_coordinator(hass, call.data.get("entry_id"))
+        if coord:
+            await coord.async_delete_all_effects(
+                include_group=bool(call.data.get("include_group", False))
+            )
+
+    async def handle_sync_cloud_catalog(call: ServiceCall) -> None:
+        await _async_run_cloud_sync(
+            hass,
+            precompile=bool(call.data.get("precompile", False)),
+        )
 
     hass.services.async_register(DOMAIN, SERVICE_SET_MODE, handle_set_mode)
     hass.services.async_register(
@@ -524,6 +849,13 @@ def _async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_STOP_RT_EFFECT, handle_stop_rt_effect)
     hass.services.async_register(
         DOMAIN, SERVICE_CONFIGURE_SYNC_GROUP, handle_configure_sync_group
+    )
+    hass.services.async_register(DOMAIN, SERVICE_APPLY_SCENE, handle_apply_scene)
+    hass.services.async_register(
+        DOMAIN, SERVICE_DELETE_ALL_EFFECTS, handle_delete_all_effects
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_SYNC_CLOUD_CATALOG, handle_sync_cloud_catalog
     )
 
 
@@ -554,6 +886,7 @@ async def _async_configure_group_internal(
     hass: HomeAssistant,
     master_entry_id: str,
     slave_entry_ids: list[str],
+    compat_mode: int = 0,
 ) -> dict[str, Any]:
     """Atomically configure Master/Slave group synchronization across selected controllers."""
     coordinators = _sync_active_coordinators(hass)
@@ -565,7 +898,6 @@ async def _async_configure_group_internal(
     if not master_coord.host or not (master_coord.data and master_coord.data.online):
         raise ValueError("Master controller must be online before configuring sync group")
 
-    # Deduplicate and validate all slaves up-front before touching any device
     unique_slaves: list[TwinklyProCoordinator] = []
     seen_ids: set[str] = set()
     for sid in slave_entry_ids:
@@ -586,12 +918,16 @@ async def _async_configure_group_internal(
         unique_slaves.append(slave_coord)
 
     if not unique_slaves:
-        # Disband group on master and any currently attached slaves
         targets_to_disband: list[TwinklyProCoordinator] = [master_coord]
         master_group_uid = master_coord.data.sync.group_uid if master_coord.data else ""
         master_uuid = master_coord.data.gestalt.uuid if master_coord.data else ""
         for coord in coordinators.values():
-            if coord is master_coord or coord.is_music_dongle or not coord.data or not coord.data.online:
+            if (
+                coord is master_coord
+                or coord.is_music_dongle
+                or not coord.data
+                or not coord.data.online
+            ):
                 continue
             if (
                 (master_group_uid and coord.data.sync.group_uid == master_group_uid)
@@ -613,16 +949,18 @@ async def _async_configure_group_internal(
         await asyncio.gather(*(c.async_request_refresh() for c in targets_to_disband))
         return {"group_uid": "", "mode": "none"}
 
-    # Two-phase creation: snapshot prior states -> apply Master & Slaves -> rollback on any error
     group_uid = uuid.uuid4().hex[:16]
     master_gestalt = await master_coord.client.get_gestalt()
     master_uuid = master_gestalt.uuid
+    clean_compat = 1 if compat_mode else 0
 
     modified_states: list[tuple[TwinklyProCoordinator, SyncInfo]] = []
     try:
         prev_master = master_coord.data.sync if master_coord.data else SyncInfo()
         async with master_coord._cmd_lock:
-            await master_coord.client.set_sync(mode="master", group_uid=group_uid)
+            await master_coord.client.set_sync(
+                mode="master", group_uid=group_uid, compat_mode=clean_compat
+            )
         modified_states.append((master_coord, prev_master))
 
         for idx, slave_coord in enumerate(unique_slaves, start=1):
@@ -633,6 +971,7 @@ async def _async_configure_group_internal(
                     group_uid=group_uid,
                     master_uid=master_uuid,
                     slave_id=idx,
+                    compat_mode=clean_compat,
                 )
             modified_states.append((slave_coord, prev_slave))
     except Exception:
@@ -644,7 +983,12 @@ async def _async_configure_group_internal(
         *(s.async_request_refresh() for s in unique_slaves),
     )
 
-    return {"group_uid": group_uid, "mode": "master", "slaves": len(unique_slaves)}
+    return {
+        "group_uid": group_uid,
+        "mode": "master",
+        "slaves": len(unique_slaves),
+        "compat_mode": clean_compat,
+    }
 
 
 # -----------------------------------------------------------------------------
@@ -654,7 +998,8 @@ async def _async_configure_group_internal(
 
 async def _async_register_studio_panel(hass: HomeAssistant) -> None:
     """Register static frontend assets and the Twinkly Studio sidebar panel."""
-    if hass.data[DOMAIN].get("panel_registered"):
+    domain_data = _ensure_domain_data(hass)
+    if domain_data.get("panel_registered"):
         return
 
     frontend_dir = Path(__file__).parent / "frontend"
@@ -674,15 +1019,17 @@ async def _async_register_studio_panel(hass: HomeAssistant) -> None:
         frontend_url_path=PANEL_URL_PATH,
         sidebar_title=PANEL_TITLE,
         sidebar_icon=PANEL_ICON,
-        module_url=f"{PANEL_STATIC_PATH}/panel.js",
+        module_url=f"{PANEL_STATIC_PATH}/panel.js?v={VERSION}",
         embed_iframe=False,
         require_admin=False,
     )
-    hass.data[DOMAIN]["panel_registered"] = True
+    domain_data["panel_registered"] = True
 
 
 def _serialize_coordinator(
-    entry_id: str, coord: TwinklyProCoordinator
+    entry_id: str,
+    coord: TwinklyProCoordinator,
+    movie_cache: TwinklyMovieCache | None = None,
 ) -> dict[str, Any]:
     """Serialize a coordinator's full device snapshot for the Twinkly Studio web panel."""
     snap = coord.data
@@ -691,12 +1038,20 @@ def _serialize_coordinator(
             "entry_id": entry_id,
             "host": coord.host,
             "online": False,
+            "last_error": coord.last_error,
         }
     target = coord.get_target_coordinator()
+    cached_effects: dict[str, list[str]] = {}
+    if movie_cache is not None and snap.layout.coordinates and not coord.is_music_dongle:
+        lh = compute_layout_hash(snap.layout.coordinates)
+        mac = snap.gestalt.mac or coord.coord_id
+        cached_effects = movie_cache.list_cached_effect_keys(mac, lh)
+
     return {
         "entry_id": entry_id,
         "host": snap.host,
         "online": snap.online,
+        "last_error": coord.last_error,
         "is_music_dongle": coord.is_music_dongle,
         "name": snap.gestalt.device_name,
         "mac": snap.gestalt.mac,
@@ -707,6 +1062,14 @@ def _serialize_coordinator(
         "led_profile": snap.gestalt.led_profile,
         "bytes_per_led": snap.gestalt.bytes_per_led,
         "mode": snap.mode,
+        "capabilities": {
+            "device_category": snap.capabilities.device_category,
+            "generation": snap.capabilities.generation,
+            "is_matrix_tiles": snap.capabilities.is_matrix_tiles,
+            "supports_music_reactive": snap.capabilities.supports_music_reactive,
+            "supports_color_mode": snap.capabilities.supports_color_mode,
+            "supports_sync_group": snap.capabilities.supports_sync_group,
+        },
         "brightness": {
             "enabled": snap.brightness.enabled,
             "value": snap.brightness.value,
@@ -717,11 +1080,13 @@ def _serialize_coordinator(
             "blue": snap.color.blue,
             "white": snap.color.white,
         },
+        "timer": snap.timer.to_dict(),
         "sync": {
             "mode": snap.sync.mode,
             "group_uid": snap.sync.group_uid,
             "master_uid": snap.sync.master_uid,
             "slave_id": snap.sync.slave_id,
+            "compat_mode": snap.sync.compat_mode,
             "routed_to_master_entry_id": (
                 target.coord_id if target is not coord else None
             ),
@@ -758,7 +1123,13 @@ def _serialize_coordinator(
         "music": {
             "enabled": snap.music.enabled,
             "active": snap.music.active,
+            "mode": snap.music.mode,
+            "auto_mode": snap.music.auto_mode,
+            "sensitivity": snap.music.sensitivity,
             "current_driver_id": snap.music.current_driver_id,
+            "current_driver_unique_id": snap.music.current_driver_unique_id,
+            "current_driverset_id": snap.music.current_driverset_id,
+            "driversets": [ds.to_dict() for ds in snap.music.driversets],
             "drivers": [
                 {"id": d.id, "unique_id": d.unique_id, "name": d.name}
                 for d in snap.music.drivers
@@ -769,8 +1140,24 @@ def _serialize_coordinator(
             "synthesized": snap.layout.synthesized,
             "coordinates": [c.to_dict() for c in snap.layout.coordinates],
         },
+        "cached_effects": cached_effects,
         "is_rt_streaming": snap.is_rt_streaming,
         "active_rt_preset": snap.active_rt_preset,
+    }
+
+
+def _serialize_cloud_status(domain_data: dict[str, Any]) -> dict[str, Any]:
+    """Return non-secret cloud sync metadata (never exposes Bearer token)."""
+    auth = domain_data.get("cloud_auth", {})
+    studio = domain_data.get("studio_data", {})
+    return {
+        "authenticated": bool(auth.get("token")),
+        "email": str(auth.get("email") or ""),
+        "last_sync": str(studio.get("last_cloud_sync") or ""),
+        "cloud_effects_count": len(studio.get("cloud_effects") or []),
+        "cloud_packs_count": len(studio.get("cloud_packs") or []),
+        "cloud_scenes_count": len(studio.get("cloud_scenes") or []),
+        "diagnostics": studio.get("cloud_diagnostics") or {},
     }
 
 
@@ -778,7 +1165,8 @@ if _HAS_HA:
 
     def _async_register_websocket_api(hass: HomeAssistant) -> None:
         """Register WebSocket commands for the Twinkly Studio web panel."""
-        if hass.data[DOMAIN].get("ws_registered"):
+        domain_data = _ensure_domain_data(hass)
+        if domain_data.get("ws_registered"):
             return
 
         websocket_api.async_register_command(hass, ws_get_state)
@@ -786,33 +1174,10 @@ if _HAS_HA:
         websocket_api.async_register_command(hass, ws_apply_effect)
         websocket_api.async_register_command(hass, ws_save_playlist)
         websocket_api.async_register_command(hass, ws_configure_group)
-        hass.data[DOMAIN]["ws_registered"] = True
-
-    @websocket_api.websocket_command(
-        {
-            vol.Required("type"): "twinkly_pro/get_state",
-        }
-    )
-    @websocket_api.async_response
-    async def ws_get_state(
-        hass: HomeAssistant,
-        connection: websocket_api.ActiveConnection,
-        msg: dict[str, Any],
-    ) -> None:
-        """Return full state of all Twinkly Pro devices, presets, and gallery."""
-        coordinators = _sync_active_coordinators(hass)
-        devices = [
-            _serialize_coordinator(entry_id, coord)
-            for entry_id, coord in coordinators.items()
-        ]
-        connection.send_result(
-            msg["id"],
-            {
-                "devices": devices,
-                "presets": BUILTIN_EFFECT_PRESETS,
-                "gallery": CURATED_GALLERY_TEMPLATES,
-            },
-        )
+        websocket_api.async_register_command(hass, ws_precompile_effects)
+        websocket_api.async_register_command(hass, ws_cloud_sync)
+        websocket_api.async_register_command(hass, ws_studio_data)
+        domain_data["ws_registered"] = True
 
     def _require_admin_user(
         connection: websocket_api.ActiveConnection, msg_id: int
@@ -828,6 +1193,43 @@ if _HAS_HA:
 
     @websocket_api.websocket_command(
         {
+            vol.Required("type"): "twinkly_pro/get_state",
+        }
+    )
+    @websocket_api.async_response
+    async def ws_get_state(
+        hass: HomeAssistant,
+        connection: websocket_api.ActiveConnection,
+        msg: dict[str, Any],
+    ) -> None:
+        """Return full state of all Twinkly Pro devices, presets, gallery, packs, scenes, and cache."""
+        domain_data = await _async_ensure_stores_loaded(hass)
+        movie_cache: TwinklyMovieCache | None = domain_data.get("movie_cache")
+        coordinators = _sync_active_coordinators(hass)
+        devices = [
+            _serialize_coordinator(entry_id, coord, movie_cache=movie_cache)
+            for entry_id, coord in coordinators.items()
+        ]
+        studio = domain_data["studio_data"]
+        connection.send_result(
+            msg["id"],
+            {
+                "version": VERSION,
+                "devices": devices,
+                "presets": BUILTIN_EFFECT_PRESETS,
+                "music_presets": list(MUSIC_PRESET_KEYS),
+                "gallery": _build_merged_gallery(domain_data),
+                "packs": _build_merged_packs(domain_data),
+                "tags": ALL_GALLERY_TAGS,
+                "favorites": list(studio.get("favorites") or []),
+                "scenes": list(studio.get("user_scenes") or []),
+                "cloud_status": _serialize_cloud_status(domain_data),
+                "cache_stats": movie_cache.stats() if movie_cache else {},
+            },
+        )
+
+    @websocket_api.websocket_command(
+        {
             vol.Required("type"): "twinkly_pro/control_device",
             vol.Required("entry_id"): str,
             vol.Required("action"): str,
@@ -840,7 +1242,9 @@ if _HAS_HA:
         connection: websocket_api.ActiveConnection,
         msg: dict[str, Any],
     ) -> None:
-        """Execute quick control actions from the Twinkly Studio web panel."""
+        """Execute control actions from the Twinkly Studio web panel."""
+        domain_data = await _async_ensure_stores_loaded(hass)
+        movie_cache: TwinklyMovieCache | None = domain_data.get("movie_cache")
         coord = _resolve_coordinator(hass, msg["entry_id"])
         if not coord:
             connection.send_error(msg["id"], "not_found", "Device not found")
@@ -848,7 +1252,7 @@ if _HAS_HA:
 
         action = msg["action"]
         payload = msg.get("payload", {})
-        if action == "delete_all_movies" and not _require_admin_user(
+        if action in ("delete_all_movies", "rename_device") and not _require_admin_user(
             connection, msg["id"]
         ):
             return
@@ -879,14 +1283,41 @@ if _HAS_HA:
                     driver_id=int(payload["driver_id"]),
                     unique_id=str(payload.get("unique_id", "")),
                 )
+            elif action == "select_music_driverset":
+                await coord.async_set_music_driverset(int(payload["driverset_id"]))
+            elif action == "set_music_auto":
+                await coord.async_set_music_auto_mode(bool(payload.get("enabled", True)))
+            elif action == "next_music_driver":
+                await coord.async_next_music_driver()
+            elif action == "set_mic_sensitivity":
+                await coord.async_set_mic_sensitivity(int(payload.get("value", 75)))
+            elif action == "set_timer":
+                await coord.async_set_timer(
+                    time_on=int(payload.get("time_on", -1)),
+                    time_off=int(payload.get("time_off", -1)),
+                )
+            elif action == "rename_device":
+                await coord.async_rename_device(str(payload.get("name", "")))
             elif action == "delete_all_movies":
-                target = coord.get_target_coordinator(strict=True)
-                async with target._cmd_lock:
-                    if target.streamer.is_streaming:
-                        await target.streamer.stop()
-                    await target.client.delete_all_movies()
-                    target._force_catalog_refresh = True
-                await target.async_request_refresh()
+                include_group = bool(payload.get("include_group", False))
+                cleared = await coord.async_delete_all_effects(
+                    include_group=include_group
+                )
+                coordinators = _sync_active_coordinators(hass)
+                connection.send_result(
+                    msg["id"],
+                    {
+                        "cleared_devices": cleared,
+                        "device": _serialize_coordinator(
+                            coord.coord_id, coord, movie_cache=movie_cache
+                        ),
+                        "devices": [
+                            _serialize_coordinator(eid, c, movie_cache=movie_cache)
+                            for eid, c in coordinators.items()
+                        ],
+                    },
+                )
+                return
             elif action == "refresh":
                 coord._force_catalog_refresh = True
                 await coord.async_request_refresh()
@@ -898,7 +1329,11 @@ if _HAS_HA:
 
             connection.send_result(
                 msg["id"],
-                {"device": _serialize_coordinator(coord.coord_id, coord)},
+                {
+                    "device": _serialize_coordinator(
+                        coord.coord_id, coord, movie_cache=movie_cache
+                    )
+                },
             )
         except Exception as err:
             _LOGGER.exception("Error in twinkly_pro/control_device")
@@ -919,6 +1354,8 @@ if _HAS_HA:
             vol.Optional("duration", default=6.0): vol.All(
                 vol.Coerce(float), vol.Range(min=MIN_DURATION, max=MAX_DURATION)
             ),
+            vol.Optional("fit_mode", default="stretch"): vol.In(list(VALID_FIT_MODES)),
+            vol.Optional("effect_id"): vol.Any(None, str),
             vol.Optional("params", default={}): dict,
         }
     )
@@ -928,19 +1365,24 @@ if _HAS_HA:
         connection: websocket_api.ActiveConnection,
         msg: dict[str, Any],
     ) -> None:
-        """Start live UDP RT effect or compile & upload 2D/3D movie to device flash."""
+        """Start live UDP RT effect or compile/serve-from-cache & upload movie to flash."""
         if msg["target_mode"] == "upload" and not _require_admin_user(
             connection, msg["id"]
         ):
             return
 
+        domain_data = await _async_ensure_stores_loaded(hass)
+        movie_cache: TwinklyMovieCache | None = domain_data.get("movie_cache")
         coord = _resolve_coordinator(hass, msg["entry_id"])
         if not coord:
             connection.send_error(msg["id"], "not_found", "Device not found")
             return
 
         try:
-            clean_params = validate_effect_params(msg.get("params"))
+            fit_mode = normalize_fit_mode(msg.get("fit_mode"), "stretch")
+            clean_params = validate_effect_params(
+                {**(msg.get("params") or {}), "fit_mode": fit_mode}
+            )
             if msg["target_mode"] == "rt":
                 await coord.async_start_rt_effect(
                     preset=msg["preset"],
@@ -956,17 +1398,267 @@ if _HAS_HA:
                     fps=int(msg["fps"]),
                     params=clean_params,
                     activate=True,
+                    fit_mode=fit_mode,
+                    effect_id=msg.get("effect_id"),
                 )
 
             connection.send_result(
                 msg["id"],
                 {
                     "movie_id": movie_id,
-                    "device": _serialize_coordinator(coord.coord_id, coord),
+                    "device": _serialize_coordinator(
+                        coord.coord_id, coord, movie_cache=movie_cache
+                    ),
+                    "cache_stats": movie_cache.stats() if movie_cache else {},
                 },
             )
         except Exception as err:
             _LOGGER.exception("Error in twinkly_pro/apply_effect")
+            connection.send_error(msg["id"], "execution_error", str(err))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "twinkly_pro/precompile_effects",
+            vol.Optional("effect_ids"): [str],
+            vol.Optional("entry_ids"): [str],
+        }
+    )
+    @websocket_api.async_response
+    async def ws_precompile_effects(
+        hass: HomeAssistant,
+        connection: websocket_api.ActiveConnection,
+        msg: dict[str, Any],
+    ) -> None:
+        """Pre-compile effects for all 3 fit modes into the persistent disk cache."""
+        if not _require_admin_user(connection, msg["id"]):
+            return
+        try:
+            res = await _async_precompile_effects(
+                hass,
+                effect_ids=msg.get("effect_ids"),
+                entry_ids=msg.get("entry_ids"),
+            )
+            domain_data = await _async_ensure_stores_loaded(hass)
+            movie_cache: TwinklyMovieCache | None = domain_data.get("movie_cache")
+            coordinators = _sync_active_coordinators(hass)
+            res["devices"] = [
+                _serialize_coordinator(eid, c, movie_cache=movie_cache)
+                for eid, c in coordinators.items()
+            ]
+            connection.send_result(msg["id"], res)
+        except Exception as err:
+            _LOGGER.exception("Error in twinkly_pro/precompile_effects")
+            connection.send_error(msg["id"], "execution_error", str(err))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "twinkly_pro/cloud_sync",
+            vol.Optional("email", default=""): str,
+            vol.Optional("password", default=""): str,
+            vol.Optional("precompile", default=False): bool,
+        }
+    )
+    @websocket_api.async_response
+    async def ws_cloud_sync(
+        hass: HomeAssistant,
+        connection: websocket_api.ActiveConnection,
+        msg: dict[str, Any],
+    ) -> None:
+        """Login to Twinkly Cloud (optional) and refresh cloud effects catalog."""
+        if not _require_admin_user(connection, msg["id"]):
+            return
+        try:
+            summary = await _async_run_cloud_sync(
+                hass,
+                email=str(msg.get("email") or ""),
+                password=str(msg.get("password") or ""),
+                precompile=bool(msg.get("precompile", False)),
+            )
+            domain_data = await _async_ensure_stores_loaded(hass)
+            movie_cache: TwinklyMovieCache | None = domain_data.get("movie_cache")
+            connection.send_result(
+                msg["id"],
+                {
+                    "summary": summary,
+                    "cloud_status": _serialize_cloud_status(domain_data),
+                    "gallery": _build_merged_gallery(domain_data),
+                    "packs": _build_merged_packs(domain_data),
+                    "cache_stats": movie_cache.stats() if movie_cache else {},
+                },
+            )
+        except Exception as err:
+            _LOGGER.exception("Error in twinkly_pro/cloud_sync")
+            connection.send_error(msg["id"], "execution_error", str(err))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "twinkly_pro/studio_data",
+            vol.Required("action"): str,
+            vol.Optional("payload", default={}): dict,
+        }
+    )
+    @websocket_api.async_response
+    async def ws_studio_data(
+        hass: HomeAssistant,
+        connection: websocket_api.ActiveConnection,
+        msg: dict[str, Any],
+    ) -> None:
+        """Manage Favorites, Custom Effects, and User Installation Scenes."""
+        domain_data = await _async_ensure_stores_loaded(hass)
+        studio = domain_data["studio_data"]
+        action = msg["action"]
+        payload = msg.get("payload", {})
+
+        try:
+            if action == "toggle_favorite":
+                eid = str(payload.get("effect_id") or "").strip()
+                if not eid:
+                    raise ValueError("effect_id required")
+                favs: list[str] = list(studio.get("favorites") or [])
+                if eid in favs:
+                    favs.remove(eid)
+                else:
+                    favs.append(eid)
+                studio["favorites"] = favs
+                await _async_save_studio_data(hass)
+                connection.send_result(msg["id"], {"favorites": favs})
+                return
+
+            if action == "save_custom_effect":
+                name = str(payload.get("name") or "My Effect").strip()[:32]
+                preset = str(payload.get("preset") or "rainbow_wave")
+                if preset not in BUILTIN_EFFECT_PRESETS:
+                    raise ValueError(f"Unknown preset: {preset}")
+                eff_id = f"custom_{uuid.uuid4().hex[:10]}"
+                new_eff = {
+                    "id": eff_id,
+                    "name": name,
+                    "category": "Custom",
+                    "preset": preset,
+                    "tags": ["Art"],
+                    "pack_id": None,
+                    "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    "compatibility": ["all"],
+                    "source": "custom",
+                    "preview_url": "",
+                    "fps": max(MIN_FPS, min(MAX_FPS, int(payload.get("fps", 24)))),
+                    "duration": max(
+                        MIN_DURATION, min(MAX_DURATION, float(payload.get("duration", 6.0)))
+                    ),
+                    "params": validate_effect_params(payload.get("params")),
+                    "description": "Пользовательский эффект Twinkly Studio",
+                }
+                customs: list[dict[str, Any]] = list(studio.get("custom_effects") or [])
+                customs.insert(0, new_eff)
+                studio["custom_effects"] = customs[:100]
+                await _async_save_studio_data(hass)
+                connection.send_result(
+                    msg["id"],
+                    {"effect": new_eff, "gallery": _build_merged_gallery(domain_data)},
+                )
+                return
+
+            if action == "delete_custom_effect":
+                eid = str(payload.get("effect_id") or "")
+                customs = [
+                    e
+                    for e in (studio.get("custom_effects") or [])
+                    if str(e.get("id")) != eid
+                ]
+                studio["custom_effects"] = customs
+                await _async_save_studio_data(hass)
+                connection.send_result(
+                    msg["id"], {"gallery": _build_merged_gallery(domain_data)}
+                )
+                return
+
+            if action == "save_scene":
+                scenes: list[dict[str, Any]] = list(studio.get("user_scenes") or [])
+                if len(scenes) >= _MAX_USER_SCENES:
+                    raise ValueError(f"Достигнут лимит сцен ({_MAX_USER_SCENES}/{_MAX_USER_SCENES})")
+                sname = str(payload.get("name") or "Сцена").strip()[:32]
+                coordinators = _sync_active_coordinators(hass)
+                dev_states: list[dict[str, Any]] = []
+                for eid, c in coordinators.items():
+                    if c.is_music_dongle or not c.data:
+                        continue
+                    dev_states.append(
+                        {
+                            "entry_id": eid,
+                            "name": c.data.gestalt.device_name,
+                            "mode": c.data.mode,
+                            "brightness": c.data.brightness.value,
+                            "color": {
+                                "red": c.data.color.red,
+                                "green": c.data.color.green,
+                                "blue": c.data.color.blue,
+                                "white": c.data.color.white,
+                            },
+                            "current_movie_id": c.data.movies.current_movie_id,
+                        }
+                    )
+                scene_obj = {
+                    "id": f"scene_{uuid.uuid4().hex[:8]}",
+                    "name": sname,
+                    "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                    "devices": dev_states,
+                }
+                scenes.append(scene_obj)
+                studio["user_scenes"] = scenes
+                await _async_save_studio_data(hass)
+                connection.send_result(
+                    msg["id"], {"scene": scene_obj, "scenes": scenes}
+                )
+                return
+
+            if action == "delete_scene":
+                sid = str(payload.get("scene_id") or "")
+                scenes = [
+                    s
+                    for s in (studio.get("user_scenes") or [])
+                    if str(s.get("id")) != sid
+                ]
+                studio["user_scenes"] = scenes
+                await _async_save_studio_data(hass)
+                connection.send_result(msg["id"], {"scenes": scenes})
+                return
+
+            if action in ("apply_scene", "apply_preset_scene"):
+                sid = str(payload.get("scene_id") or "")
+                res = await _async_apply_scene_by_id(hass, sid)
+                movie_cache = domain_data.get("movie_cache")
+                coordinators = _sync_active_coordinators(hass)
+                res["devices"] = [
+                    _serialize_coordinator(eid, c, movie_cache=movie_cache)
+                    for eid, c in coordinators.items()
+                ]
+                connection.send_result(msg["id"], res)
+                return
+
+            if action == "clear_cache":
+                if not _require_admin_user(connection, msg["id"]):
+                    return
+                movie_cache = domain_data.get("movie_cache")
+                cleared = movie_cache.clear_all() if movie_cache else 0
+                coordinators = _sync_active_coordinators(hass)
+                connection.send_result(
+                    msg["id"],
+                    {
+                        "cleared": cleared,
+                        "cache_stats": movie_cache.stats() if movie_cache else {},
+                        "devices": [
+                            _serialize_coordinator(eid, c, movie_cache=movie_cache)
+                            for eid, c in coordinators.items()
+                        ],
+                    },
+                )
+                return
+
+            connection.send_error(
+                msg["id"], "invalid_action", f"Unknown studio_data action: {action}"
+            )
+        except Exception as err:
+            _LOGGER.exception("Error in twinkly_pro/studio_data")
             connection.send_error(msg["id"], "execution_error", str(err))
 
     @websocket_api.websocket_command(
@@ -997,6 +1689,8 @@ if _HAS_HA:
         if not _require_admin_user(connection, msg["id"]):
             return
 
+        domain_data = await _async_ensure_stores_loaded(hass)
+        movie_cache: TwinklyMovieCache | None = domain_data.get("movie_cache")
         coord = _resolve_coordinator(hass, msg["entry_id"])
         if not coord:
             connection.send_error(msg["id"], "not_found", "Device not found")
@@ -1015,7 +1709,11 @@ if _HAS_HA:
             await target.async_request_refresh()
             connection.send_result(
                 msg["id"],
-                {"device": _serialize_coordinator(target.coord_id, target)},
+                {
+                    "device": _serialize_coordinator(
+                        target.coord_id, target, movie_cache=movie_cache
+                    )
+                },
             )
         except Exception as err:
             _LOGGER.exception("Error in twinkly_pro/save_playlist")
@@ -1026,6 +1724,9 @@ if _HAS_HA:
             vol.Required("type"): "twinkly_pro/configure_group",
             vol.Required("master_entry_id"): str,
             vol.Optional("slave_entry_ids", default=[]): [str],
+            vol.Optional("compat_mode", default=0): vol.All(
+                vol.Coerce(int), vol.Range(min=0, max=1)
+            ),
         }
     )
     @websocket_api.async_response
@@ -1038,15 +1739,18 @@ if _HAS_HA:
         if not _require_admin_user(connection, msg["id"]):
             return
 
+        domain_data = await _async_ensure_stores_loaded(hass)
+        movie_cache: TwinklyMovieCache | None = domain_data.get("movie_cache")
         try:
             res = await _async_configure_group_internal(
                 hass,
                 master_entry_id=str(msg["master_entry_id"]),
                 slave_entry_ids=[str(x) for x in msg.get("slave_entry_ids", [])],
+                compat_mode=int(msg.get("compat_mode", 0)),
             )
             coordinators = _sync_active_coordinators(hass)
             devices = [
-                _serialize_coordinator(entry_id, coord)
+                _serialize_coordinator(entry_id, coord, movie_cache=movie_cache)
                 for entry_id, coord in coordinators.items()
             ]
             connection.send_result(msg["id"], {"group": res, "devices": devices})

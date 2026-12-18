@@ -36,11 +36,15 @@ from .twinkly_client import (
     TwinklyClient,
     TwinklyDeviceSnapshot,
     TwinklyError,
+    TwinklyMovieCache,
     TwinklyRealtimeStreamer,
     async_discover_lan_hosts,
     async_probe_discovered_host,
     compile_custom_frames_movie,
     compile_procedural_movie,
+    compute_layout_hash,
+    normalize_fit_mode,
+    validate_effect_params,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -448,6 +452,111 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
                 await self.client.set_music_sensitivity(clamped)
         self.async_update_listeners()
 
+    async def async_set_music_driverset(self, driverset_id: int) -> None:
+        """Select a music mood / driverset (e.g. Dance, Classic, Ambient)."""
+        target = self.get_target_coordinator(strict=True)
+        if not target.host:
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            if target.streamer.is_streaming:
+                await target.streamer.stop()
+            await target.client.set_music_driverset(
+                driverset_id=int(driverset_id), activate_music_mode=True
+            )
+            target._force_catalog_refresh = True
+        await target.async_request_refresh()
+
+    async def async_set_music_auto_mode(self, enabled: bool = True) -> None:
+        """Toggle random/automatic music preset cycling."""
+        target = self.get_target_coordinator(strict=True)
+        if not target.host:
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            if target.streamer.is_streaming:
+                await target.streamer.stop()
+            await target.client.set_music_auto_mode(enabled=enabled)
+            target._force_catalog_refresh = True
+        await target.async_request_refresh()
+
+    async def async_next_music_driver(self) -> None:
+        """Skip to the next music preset via hardware API."""
+        target = self.get_target_coordinator(strict=True)
+        if not target.host:
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            await target.client.next_music_driver()
+            target._force_catalog_refresh = True
+        await target.async_request_refresh()
+
+    async def async_set_timer(self, time_on: int, time_off: int) -> None:
+        """Configure the controller hardware on/off schedule timer."""
+        target = self.get_target_coordinator(strict=True)
+        if not target.host:
+            raise TwinklyError("Device is offline (no IP address)")
+        async with target._cmd_lock:
+            await target.client.set_timer(time_on=int(time_on), time_off=int(time_off))
+            target._force_catalog_refresh = True
+        await target.async_request_refresh()
+
+    async def async_rename_device(self, name: str) -> None:
+        """Rename the device on the hardware controller and refresh state."""
+        clean_name = str(name or "").strip()[:32]
+        if not clean_name:
+            raise ValueError("Device name cannot be empty")
+        if not self.host:
+            raise TwinklyError("Device is offline (no IP address)")
+        async with self._cmd_lock:
+            await self.client.set_device_name(clean_name)
+        new_cfg = {**self.device_config, CONF_DEVICE_NAME: clean_name}
+        self.device_config = new_cfg
+        await self.async_request_refresh()
+
+    async def async_delete_all_effects(self, include_group: bool = False) -> int:
+        """Delete playlist and all stored movies from this device (or its entire sync group)."""
+        target = self.get_target_coordinator(strict=True)
+        targets: list[TwinklyProCoordinator] = [target]
+
+        if include_group and target.data and target.data.sync.is_grouped:
+            group_uid = target.data.sync.group_uid
+            target_uuid = target.data.gestalt.uuid
+            coordinators: dict[str, TwinklyProCoordinator] = (
+                self.hass.data.get(DOMAIN, {}).get("coordinators", {})
+            )
+            seen_ids: set[int] = {id(target)}
+            for other in coordinators.values():
+                if id(other) in seen_ids or other.is_music_dongle or not other.host:
+                    continue
+                if not other.data or not other.data.online:
+                    continue
+                same_group = (
+                    (bool(group_uid) and other.data.sync.group_uid == group_uid)
+                    or (bool(target_uuid) and other.data.sync.master_uid == target_uuid)
+                )
+                if same_group:
+                    seen_ids.add(id(other))
+                    targets.append(other)
+
+        cleared = 0
+        for coord in targets:
+            if not coord.host:
+                continue
+            async with coord._cmd_lock:
+                if coord.streamer.is_streaming:
+                    await coord.streamer.stop()
+                try:
+                    await coord.client.delete_playlist()
+                except TwinklyError as err:
+                    if not err.is_unsupported:
+                        _LOGGER.debug(
+                            "delete_playlist on %s returned: %s", coord.host, err
+                        )
+                await coord.client.delete_all_movies()
+                coord._force_catalog_refresh = True
+                cleared += 1
+
+        await asyncio.gather(*(c.async_request_refresh() for c in targets))
+        return cleared
+
     async def async_step_music_driver(self, step: int = 1) -> None:
         """Cycle to next (+1) or previous (-1) music preset on Twinkly Music dongle."""
         snap = self.data
@@ -507,29 +616,88 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         fps: int = 20,
         params: dict[str, Any] | None = None,
         activate: bool = True,
+        fit_mode: str = "stretch",
+        effect_id: str | None = None,
     ) -> int:
-        """Compile a 2D/3D procedural movie for this device's LED layout and upload to flash."""
+        """Compile (or serve from disk cache) a 2D/3D procedural movie and upload to flash."""
         if preset not in BUILTIN_EFFECT_PRESETS:
             raise ValueError(f"Unknown effect preset '{preset}'")
         target = self.get_target_coordinator(strict=True)
         if not target.host:
             raise TwinklyError("Device is offline (no IP address)")
+
+        clean_params = validate_effect_params(params)
+        effective_fit = normalize_fit_mode(
+            fit_mode or clean_params.get("fit_mode"), "stretch"
+        )
+        clean_params["fit_mode"] = effective_fit
+        cache_eff_id = effect_id or f"preset_{preset}"
+        movie_cache: TwinklyMovieCache | None = (
+            self.hass.data.get(DOMAIN, {}).get("movie_cache")
+        )
+
         async with target._cmd_lock:
             if target.streamer.is_streaming:
                 await target.streamer.stop()
 
             gestalt = await target.client.get_gestalt()
             layout = await target.client.get_layout()
+            layout_hash = compute_layout_hash(layout.coordinates)
+            params_hash = TwinklyMovieCache.hash_params(clean_params)
+            mac = gestalt.mac or target.coord_id
 
-            raw_bytes, frames_count, uid = compile_procedural_movie(
-                preset=preset,
-                coordinates=layout.coordinates,
-                duration_seconds=duration_seconds,
-                fps=fps,
-                bytes_per_led=gestalt.bytes_per_led,
-                params=params,
-                color_profile=gestalt.led_profile,
-            )
+            cached = None
+            cache_key = ""
+            if movie_cache is not None:
+                cache_key = TwinklyMovieCache.make_key(
+                    mac=mac,
+                    layout_hash=layout_hash,
+                    effect_id=cache_eff_id,
+                    fit_mode=effective_fit,
+                    params_hash=params_hash,
+                    fps=fps,
+                    duration=duration_seconds,
+                    bytes_per_led=gestalt.bytes_per_led,
+                    color_profile=gestalt.led_profile,
+                )
+                cached = await self.hass.async_add_executor_job(
+                    movie_cache.get, cache_key
+                )
+
+            if cached is not None:
+                raw_bytes = cached.raw_bytes
+                frames_count = cached.frames_number
+                uid = cached.unique_id
+            else:
+                raw_bytes, frames_count, uid = await self.hass.async_add_executor_job(
+                    compile_procedural_movie,
+                    preset,
+                    layout.coordinates,
+                    duration_seconds,
+                    fps,
+                    gestalt.bytes_per_led,
+                    clean_params,
+                    gestalt.led_profile,
+                    effective_fit,
+                )
+                if movie_cache is not None and cache_key:
+                    await self.hass.async_add_executor_job(
+                        movie_cache.put,
+                        cache_key,
+                        raw_bytes,
+                        frames_count,
+                        fps,
+                        uid,
+                        {
+                            "mac": mac.lower(),
+                            "layout_hash": layout_hash,
+                            "effect_id": cache_eff_id,
+                            "preset": preset,
+                            "fit_mode": effective_fit,
+                            "params_hash": params_hash,
+                        },
+                    )
+
             movie_id = await target.client.upload_movie(
                 name=name,
                 raw_frames=raw_bytes,
