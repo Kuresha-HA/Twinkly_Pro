@@ -1,5 +1,5 @@
 /**
- * Twinkly Studio Pro v0.6.0 — Embedded Custom Web Panel for Home Assistant
+ * Twinkly Studio Pro v0.6.1 — Embedded Custom Web Panel for Home Assistant
  * Full mobile-app parity: Controls, Music Moods/Drivers, Hardware Timer, Live Gallery
  * with Filters & Packs, 3-Mode Aspect Mapping, Disk Cache, Cloud Sync, Scenes & Groups.
  */
@@ -10,7 +10,7 @@ import {
   computeEffectColor,
   mapNormalizedCoords,
   renderTileFrame,
-} from "./effects_engine.js?v=0.6.0";
+} from "./effects_engine.js?v=0.6.1";
 
 const _SEC_PER_MIN = 60;
 const _MIN_PER_DAY = 1440;
@@ -40,7 +40,7 @@ class TwinklyProPanel extends HTMLElement {
     this._statusMsg = "";
     this._statusType = "info";
 
-    this._version = "0.6.0";
+    this._version = "0.6.1";
     this._devices = [];
     this._presets = {};
     this._musicPresets = [];
@@ -79,8 +79,10 @@ class TwinklyProPanel extends HTMLElement {
     this._genScale = 1.0;
     this._genFps = 24;
     this._genDuration = 6;
+    this._previewEffectId = null;
     this._orbitAngle = 0.0;
-    this._autoRotate = true;
+    this._autoRotate = false;
+    this._rotateStartTime = performance.now();
 
     // Playlist draft
     this._playlistDraft = [];
@@ -515,7 +517,7 @@ class TwinklyProPanel extends HTMLElement {
     }
 
     if (this._autoRotate) {
-      this._orbitAngle = ((now - this._startTime) * 0.0004) % (Math.PI * 2);
+      this._orbitAngle = ((now - this._rotateStartTime) * 0.00045) % (Math.PI * 2);
     }
 
     const mapped = mapNormalizedCoords(rawCoords, this._fitMode);
@@ -792,10 +794,13 @@ class TwinklyProPanel extends HTMLElement {
 
         .gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 14px; }
         .eff-tile {
-          background: #100c1e; border: 1px solid #2b2244; border-radius: 14px;
-          overflow: hidden; display: flex; flex-direction: column;
+          background: #100c1e; border: 1.5px solid #2b2244; border-radius: 14px;
+          overflow: hidden; display: flex; flex-direction: column; transition: border-color 0.15s, box-shadow 0.15s;
         }
-        .eff-preview-wrap { position: relative; aspect-ratio: 4/3; background: #080612; }
+        .eff-tile.preview-active {
+          border-color: #ff5e3a; box-shadow: 0 0 0 2px rgba(255,94,58,0.28);
+        }
+        .eff-preview-wrap { position: relative; aspect-ratio: 4/3; background: #080612; cursor: pointer; }
         .eff-preview-wrap canvas, .eff-preview-wrap img { width: 100%; height: 100%; display: block; object-fit: cover; }
         .eff-overlay-top { position: absolute; top: 6px; left: 6px; right: 6px; display: flex; justify-content: space-between; align-items: flex-start; gap: 4px; pointer-events: none; }
         .eff-fav { pointer-events: auto; background: rgba(13,10,26,0.72); border: none; color: #fff; border-radius: 50%; width: 26px; height: 26px; cursor: pointer; font-size: 13px; }
@@ -917,13 +922,23 @@ class TwinklyProPanel extends HTMLElement {
 
           <div class="card">
             <div class="card-title">
-              <span>3D/2D Предпросмотр (${this._esc(FIT_MODE_SHORT[this._fitMode])})</span>
-              <label style="font-size:11px; cursor:pointer;">
-                <input type="checkbox" id="chk-autorotate" ${this._autoRotate ? "checked" : ""}/> 3D
-              </label>
+              <span id="preview-title">Предпросмотр: ${this._esc(this._genName || this._genPreset)}</span>
+              <div style="display:flex; align-items:center; gap:8px;">
+                ${
+                  this._autoRotate || Math.abs(this._orbitAngle) > 0.001
+                    ? `<button class="btn btn-sm" id="btn-reset-angle" title="Вернуть вид спереди">↺ Сброс</button>`
+                    : ""
+                }
+                <label style="font-size:11px; cursor:pointer; display:inline-flex; align-items:center; gap:4px; white-space:nowrap;">
+                  <input type="checkbox" id="chk-autorotate" ${this._autoRotate ? "checked" : ""}/> Вращать 3D
+                </label>
+              </div>
             </div>
             <canvas id="led-preview-canvas" width="300" height="245"></canvas>
-            <div style="margin-top:10px; display:flex; justify-content:center;">
+            <div style="margin-top:8px; text-align:center; font-size:11px; color:#9c92b8;">
+              Режим: <b>${this._esc(FIT_MODE_SHORT[this._fitMode])}</b>
+            </div>
+            <div style="margin-top:8px; display:flex; justify-content:center;">
               ${this._renderFitSelector(true)}
             </div>
             <div class="btn-row" style="margin-top:10px; justify-content:space-between; font-size:11.5px; color:#9c92b8;">
@@ -1190,8 +1205,8 @@ class TwinklyProPanel extends HTMLElement {
                     const isFav = this._favorites.has(item.id);
                     const safePreview = this._safeUrl(item.preview_url);
                     return `
-                      <div class="eff-tile">
-                        <div class="eff-preview-wrap">
+                      <div class="eff-tile ${this._previewEffectId === item.id ? "preview-active" : ""}">
+                        <div class="eff-preview-wrap" data-gallery-preview="${this._esc(item.id)}" title="Нажмите для предпросмотра на вашей гирлянде">
                           ${
                             safePreview
                               ? `<img src="${this._esc(safePreview)}" alt="${this._esc(item.name)}" loading="lazy" />`
@@ -1245,14 +1260,15 @@ class TwinklyProPanel extends HTMLElement {
               ${effs
                 .map(
                   (item) => `
-                <div class="eff-tile">
-                  <div class="eff-preview-wrap">
+                <div class="eff-tile ${this._previewEffectId === item.id ? "preview-active" : ""}">
+                  <div class="eff-preview-wrap" data-gallery-preview="${this._esc(item.id)}" title="Нажмите для предпросмотра на вашей гирлянде">
                     <canvas width="144" height="108" data-tile-preset="${this._esc(item.preset)}" data-tile-params="${this._tileParamsAttr(item)}" data-tile-grid="12"></canvas>
                     <div class="eff-overlay-top">${this._cacheBadgeHtml(dev, item.id)}</div>
                   </div>
                   <div class="eff-body">
                     <div class="eff-title">${this._esc(item.name)}</div>
                     <div class="eff-actions">
+                      <button class="btn btn-sm" data-gallery-preview="${this._esc(item.id)}">3D</button>
                       <button class="btn btn-sm btn-accent" data-gallery-rt="${this._esc(item.id)}">Live</button>
                       <button class="btn btn-sm btn-primary" data-gallery-upload="${this._esc(item.id)}">Загрузить</button>
                     </div>
@@ -1717,12 +1733,26 @@ class TwinklyProPanel extends HTMLElement {
     root.querySelectorAll("[data-select-entry]").forEach((el) =>
       el.addEventListener("click", () => {
         this._selectedEntryId = el.getAttribute("data-select-entry");
+        this._autoRotate = false;
+        this._orbitAngle = 0.0;
         this._syncDraftFromDevice(this._currentDevice);
         this._renderContent();
       })
     );
     root.querySelector("#chk-autorotate")?.addEventListener("change", (e) => {
-      this._autoRotate = e.target.checked;
+      if (e.target.checked) {
+        this._autoRotate = true;
+        this._rotateStartTime = performance.now();
+      } else {
+        this._autoRotate = false;
+        this._orbitAngle = 0.0;
+      }
+      this._renderContent();
+    });
+    root.querySelector("#btn-reset-angle")?.addEventListener("click", () => {
+      this._autoRotate = false;
+      this._orbitAngle = 0.0;
+      this._renderContent();
     });
     root.querySelectorAll("[data-fit-mode]").forEach((btn) =>
       btn.addEventListener("click", () => {
@@ -1872,6 +1902,7 @@ class TwinklyProPanel extends HTMLElement {
     const loadTpl = (id) => {
       const tpl = this._gallery.find((g) => g.id === id);
       if (!tpl) return null;
+      this._previewEffectId = tpl.id;
       this._genPreset = tpl.preset;
       this._genName = tpl.name;
       this._genFps = tpl.fps || 22;
@@ -1883,10 +1914,14 @@ class TwinklyProPanel extends HTMLElement {
       this._genTertiary = tpl.params?.tertiary_color || "#7c00ff";
       return tpl;
     };
-    root.querySelectorAll("[data-gallery-preview]").forEach((btn) =>
-      btn.addEventListener("click", () => {
-        const t = loadTpl(btn.getAttribute("data-gallery-preview"));
-        if (t) this._updateStatus(`Предпросмотр 3D: ${t.name}`, "info");
+    root.querySelectorAll("[data-gallery-preview]").forEach((el) =>
+      el.addEventListener("click", (e) => {
+        if (e.target.closest("[data-fav-id]")) return;
+        const t = loadTpl(el.getAttribute("data-gallery-preview"));
+        if (t) {
+          this._updateStatus(`Предпросмотр 3D: ${t.name}`, "info");
+          this._renderContent();
+        }
       })
     );
     root.querySelectorAll("[data-gallery-rt]").forEach((btn) =>
