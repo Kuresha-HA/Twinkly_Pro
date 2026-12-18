@@ -1058,10 +1058,22 @@ def _sniff_media_ext(data: bytes) -> str:
     return ""
 
 
-def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
-    """Extract (preview_url, video_url) from Twinkly Cloud `previews` object or fallback fields."""
+def _find_ci_key(d: dict[str, Any], target: str) -> Any:
+    """Case-insensitive dict lookup returning the value or None."""
+    if target in d:
+        return d[target]
+    tl = target.lower()
+    for k, v in d.items():
+        if isinstance(k, str) and k.lower() == tl:
+            return v
+    return None
+
+
+def _extract_preview_urls_with_profile(item: dict[str, Any]) -> tuple[str, str, str]:
+    """Extract (preview_url, video_url, source_profile) strictly preferring RGB/RGBW/default over AWW/MONO."""
     candidates_video: list[str] = []
     candidates_image: list[str] = []
+    used_aww = False
 
     def _collect(url_raw: Any, prefer_animated: bool = False) -> None:
         u = _safe_url(url_raw)
@@ -1070,6 +1082,8 @@ def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
         ext = _url_ext(u)
         if _is_video_url(u):
             if prefer_animated:
+                if u in candidates_video:
+                    candidates_video.remove(u)
                 candidates_video.insert(0, u)
             elif u not in candidates_video:
                 candidates_video.append(u)
@@ -1081,7 +1095,6 @@ def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
                     candidates_image.insert(0, u)
                 return
             if is_anim_img:
-                # Insert animated images ahead of static .jpg/.png while keeping existing animated order
                 insert_pos = 0
                 while insert_pos < len(candidates_image) and _url_ext(candidates_image[insert_pos]) in (".gif", ".webp"):
                     insert_pos += 1
@@ -1089,32 +1102,50 @@ def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
             else:
                 candidates_image.append(u)
 
-    def _walk_previews(node: Any, depth: int = 0) -> None:
-        if depth > 4:
-            return
+    def _collect_from_leaf(node: Any) -> None:
+        """Collect URLs from a string or leaf dict (never descends into non-RGB profiles)."""
         if isinstance(node, str):
             _collect(node)
-        elif isinstance(node, list):
-            for elem in node:
-                _walk_previews(elem, depth + 1)
         elif isinstance(node, dict):
-            # Prefer default / animated / video keys first
             for pref_key in ("animated", "video", "gif", "webp", "mp4", "default", "static"):
-                if pref_key in node:
-                    val = node[pref_key]
-                    if isinstance(val, str):
-                        _collect(val, prefer_animated=pref_key in ("animated", "video", "gif", "webp", "mp4"))
-                    else:
-                        _walk_previews(val, depth + 1)
-            for k, v in node.items():
-                if k in ("animated", "video", "gif", "webp", "mp4", "default", "static"):
-                    continue
-                _walk_previews(v, depth + 1)
+                val = _find_ci_key(node, pref_key)
+                if isinstance(val, str):
+                    _collect(val, prefer_animated=pref_key in ("animated", "video", "gif", "webp", "mp4"))
 
     previews_obj = item.get("previews")
-    if previews_obj is not None:
-        _walk_previews(previews_obj)
+    if isinstance(previews_obj, str):
+        _collect(previews_obj)
+    elif isinstance(previews_obj, dict):
+        # 1. Canonical full-color previews["default"]
+        default_val = _find_ci_key(previews_obj, "default")
+        if default_val is not None:
+            _collect_from_leaf(default_val)
 
+        # 2. Layout sections: strictly RGB -> RGBW -> direct media keys (skip AWW/W/MONO!)
+        for layout_key in ("2d", "3d", "linear"):
+            layout_obj = _find_ci_key(previews_obj, layout_key)
+            if isinstance(layout_obj, str):
+                _collect(layout_obj)
+            elif isinstance(layout_obj, dict):
+                for profile_key in ("RGB", "RGBW"):
+                    prof_obj = _find_ci_key(layout_obj, profile_key)
+                    if prof_obj is not None:
+                        _collect_from_leaf(prof_obj)
+                _collect_from_leaf(layout_obj)
+
+        # 2b. Also check top-level RGB/RGBW directly on previews dict if present
+        for profile_key in ("RGB", "RGBW"):
+            prof_obj = _find_ci_key(previews_obj, profile_key)
+            if prof_obj is not None:
+                _collect_from_leaf(prof_obj)
+
+        # 2c. Direct media keys at top of previews dict
+        for pref_key in ("animated", "video", "gif", "webp", "mp4", "static"):
+            val = _find_ci_key(previews_obj, pref_key)
+            if isinstance(val, str):
+                _collect(val, prefer_animated=pref_key in ("animated", "video", "gif", "webp", "mp4"))
+
+    # 3. Top-level fallback fields on item
     for vkey in ("video_url", "videoUrl", "mp4_url", "mp4Url", "previewVideo", "preview_video"):
         _collect(item.get(vkey), prefer_animated=True)
     for ikey in (
@@ -1132,7 +1163,7 @@ def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
     ):
         _collect(item.get(ikey))
 
-    # Fallback: inspect contentUrl / content.url only if no animated preview was found
+    # 4. Fallback: inspect contentUrl / content.url only if no animated preview was found
     has_animated = bool(candidates_video) or any(
         _url_ext(u) in (".gif", ".webp") for u in candidates_image
     )
@@ -1143,9 +1174,28 @@ def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
         if content_url and _url_ext(content_url) in _ALLOWED_PREVIEW_EXTS:
             _collect(content_url)
 
+    # 5. Last-resort fallback ONLY if nothing else exists: allow AWW
+    if not candidates_image and not candidates_video and isinstance(previews_obj, dict):
+        for layout_key in ("2d", "3d", "linear"):
+            layout_obj = _find_ci_key(previews_obj, layout_key)
+            if isinstance(layout_obj, dict):
+                aww_obj = _find_ci_key(layout_obj, "AWW")
+                if aww_obj is not None:
+                    _collect_from_leaf(aww_obj)
+                    if candidates_image or candidates_video:
+                        used_aww = True
+                        break
+
     preview_url = candidates_image[0] if candidates_image else ""
     video_url = candidates_video[0] if candidates_video else ""
-    return preview_url, video_url
+    profile_used = "AWW" if used_aww else ("RGB" if (preview_url or video_url) else "")
+    return preview_url, video_url, profile_used
+
+
+def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
+    """Extract (preview_url, video_url) strictly preferring RGB/RGBW/default over AWW."""
+    p_url, v_url, _ = _extract_preview_urls_with_profile(item)
+    return p_url, v_url
 
 
 def _extract_cloud_effect_records(body: Any) -> list[dict[str, Any]]:
@@ -1522,6 +1572,7 @@ class TwinklyCloudClient:
             "/v4/effects/source?category=custom&all=true&fields=meta",
             "/v4/effects/source?all=true&fields=meta",
             "/v4/effects/source?searchMode=and&all=true&category=store&fields=meta",
+            "/v4/effects/source?all=true&category=store",
             "/v2/effects/source?searchMode=and&all=true&category=store",
             "/v2/effects/source?all=true",
         ]
@@ -1831,8 +1882,12 @@ class TwinklyCloudClient:
 
         custom_effects_sample: list[dict[str, Any]] = []
         static_or_missing_sample: list[dict[str, Any]] = []
+        aww_fallback_count = 0
         for eff in cloud_effects:
             raw_rec = merged_raw_by_uuid.get(str(eff.get("cloud_uuid") or "")) or {}
+            _, _, p_prof = _extract_preview_urls_with_profile(raw_rec)
+            if p_prof == "AWW":
+                aww_fallback_count += 1
             p_raw = raw_rec.get("previews")
             p_keys = sorted(str(k) for k in p_raw.keys())[:10] if isinstance(p_raw, dict) else []
             p_ext = _url_ext(str(eff.get("preview_url") or ""))
@@ -1861,6 +1916,7 @@ class TwinklyCloudClient:
             "with_gif_preview": with_gif_preview,
             "with_video_preview": with_video_preview,
             "with_any_preview": with_any_preview,
+            "aww_fallback_count": aww_fallback_count,
             "user_custom_count": user_custom_count,
             "categories_found": categories_found,
             "types_found": types_found,
@@ -1891,21 +1947,21 @@ class TwinklyCloudClient:
             "diagnostics": diagnostics,
         }
 
-    async def download_preview(
+    async def download_preview_with_reason(
         self,
         url: str,
         *,
-        max_bytes: int = 4 * 1024 * 1024,
-    ) -> tuple[bytes, str] | None:
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> tuple[bytes | None, str, str]:
         """Download a remote preview image/GIF/WebP/MP4 safely.
 
-        Requests WITHOUT Authorization first (AWS S3/CloudFront presigned URLs reject
-        extra Authorization headers with HTTP 400). Retries WITH Bearer token only on
-        401/403 when the URL host belongs to *.twinkly.com or *.illucere.com.
+        Returns (data_or_None, ext, error_reason). Requests WITHOUT Authorization first
+        (AWS S3/CloudFront presigned URLs reject extra Authorization headers with HTTP 400).
+        Retries WITH Bearer token only on 401/403 when host belongs to *.twinkly.com / *.illucere.com.
         """
         clean_url = _safe_url(url)
         if not clean_url:
-            return None
+            return None, "", "invalid_url"
         session = await self._ensure_session()
         base_headers = {"User-Agent": _CLOUD_USER_AGENT}
         attempts: list[dict[str, str]] = [base_headers]
@@ -1914,32 +1970,49 @@ class TwinklyCloudClient:
                 {**base_headers, "Authorization": f"Bearer {self._token}"}
             )
 
+        last_reason = "net_err"
         for idx, req_headers in enumerate(attempts):
             try:
                 async with session.get(
                     clean_url,
                     headers=req_headers,
-                    timeout=aiohttp.ClientTimeout(total=15.0, connect=4.0, sock_read=12.0),
+                    timeout=aiohttp.ClientTimeout(total=20.0, connect=4.0, sock_read=15.0),
                 ) as resp:
                     if resp.status in (401, 403) and idx == 0 and len(attempts) > 1:
+                        last_reason = f"http_{resp.status}"
                         continue
                     if resp.status != 200:
-                        return None
+                        return None, "", f"http_{resp.status}"
                     cl = resp.headers.get("Content-Length")
                     if cl and cl.isdigit() and int(cl) > max_bytes:
-                        return None
+                        return None, "", "too_large"
                     ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                     data = await resp.read()
-                    if not data or len(data) > max_bytes:
-                        return None
+                    if not data:
+                        return None, "", "empty"
+                    if len(data) > max_bytes:
+                        return None, "", "too_large"
                     ext = _PREVIEW_CONTENT_TYPE_EXT.get(ctype) or _url_ext(clean_url) or _sniff_media_ext(data)
                     if ext not in _ALLOWED_PREVIEW_EXTS:
-                        return None
-                    return data, ext
+                        return None, "", "bad_type"
+                    return data, ext, ""
             except Exception as err:
                 _LOGGER.debug("Preview download failed for %s: %s", clean_url, err)
-                return None
-        return None
+                last_reason = "net_err"
+                return None, "", last_reason
+        return None, "", last_reason
+
+    async def download_preview(
+        self,
+        url: str,
+        *,
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> tuple[bytes, str] | None:
+        """Download a remote preview image/GIF/WebP/MP4 safely (compat wrapper)."""
+        data, ext, _ = await self.download_preview_with_reason(url, max_bytes=max_bytes)
+        if data is None:
+            return None
+        return data, ext
 
     async def compile_cloud_effect(
         self,

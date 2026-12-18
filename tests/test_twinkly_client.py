@@ -1636,6 +1636,72 @@ async def test_cloud_download_preview_magic_byte_sniffing() -> None:
         await runner.cleanup()
 
 
+def test_extract_preview_urls_prefers_rgb_over_aww() -> None:
+    """Verify _extract_preview_urls never picks AWW/MONO when default/RGB/RGBW/imageUrl exists."""
+    from custom_components.twinkly_pro.twinkly_client.cloud import (
+        _extract_preview_urls,
+        _extract_preview_urls_with_profile,
+    )
+
+    # 1. Realistic v4 payload where AWW sorts alphabetically before RGB
+    item_v4 = {
+        "name": "Matrix1",
+        "previews": {
+            "2d": {
+                "AWW": {"animated": "https://cdn.example.com/matrix_aww.gif", "static": "https://cdn.example.com/matrix_aww.jpg"},
+                "RGB": {"animated": "https://cdn.example.com/matrix_rgb.gif", "static": "https://cdn.example.com/matrix_rgb.jpg"},
+                "RGBW": {"animated": "https://cdn.example.com/matrix_rgbw.gif"},
+            },
+            "3d": {
+                "AWW": {"animated": "https://cdn.example.com/matrix_3d_aww.gif"},
+            },
+        },
+    }
+    p_url, v_url, prof = _extract_preview_urls_with_profile(item_v4)
+    assert p_url == "https://cdn.example.com/matrix_rgb.gif"
+    assert v_url == ""
+    assert prof == "RGB"
+
+    # 2. previews["default"] wins before 2d/AWW
+    item_default = {
+        "name": "RainbowVortex",
+        "previews": {
+            "default": "https://cdn.example.com/vortex_default.gif",
+            "2d": {
+                "AWW": {"animated": "https://cdn.example.com/vortex_aww.gif"},
+            },
+        },
+    }
+    assert _extract_preview_urls(item_default) == ("https://cdn.example.com/vortex_default.gif", "")
+
+    # 3. Last-resort fallback to AWW only if literally nothing else exists
+    item_aww_only = {
+        "name": "WarmCandle",
+        "previews": {
+            "2d": {
+                "AWW": {"animated": "https://cdn.example.com/candle_aww.gif"},
+            },
+        },
+    }
+    p_aww, v_aww, prof_aww = _extract_preview_urls_with_profile(item_aww_only)
+    assert p_aww == "https://cdn.example.com/candle_aww.gif"
+    assert v_aww == ""
+    assert prof_aww == "AWW"
+
+    # 4. RGBW is preferred over AWW when RGB is absent
+    item_rgbw = {
+        "name": "Snowfall",
+        "previews": {
+            "2d": {
+                "AWW": {"animated": "https://cdn.example.com/snow_aww.gif"},
+                "RGBW": {"animated": "https://cdn.example.com/snow_rgbw.gif"},
+            },
+        },
+    }
+    assert _extract_preview_urls(item_rgbw) == ("https://cdn.example.com/snow_rgbw.gif", "")
+
+
+
 
 
 

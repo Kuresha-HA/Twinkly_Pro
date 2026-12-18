@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import re
+import shutil
 from typing import TYPE_CHECKING, Any
 import uuid
 
@@ -263,18 +264,24 @@ async def _async_cache_cloud_previews(
     hass: HomeAssistant,
     cloud: TwinklyCloudClient,
     cloud_effects: list[dict[str, Any]],
-) -> tuple[int, dict[str, int]]:
-    """Download and cache best-quality Twinkly Cloud previews locally (upgrading stale static images)."""
-    preview_dir = Path(hass.config.path(".storage", "twinkly_pro_media", "cloud_previews"))
+) -> tuple[int, dict[str, Any]]:
+    """Download and cache full-color RGB Twinkly Cloud previews locally into cloud_previews_v2."""
+    media_root = Path(hass.config.path(".storage", "twinkly_pro_media"))
+    old_preview_dir = media_root / "cloud_previews"
+    if old_preview_dir.exists():
+        await hass.async_add_executor_job(shutil.rmtree, old_preview_dir, True)
+    preview_dir = media_root / "cloud_previews_v2"
     preview_dir.mkdir(parents=True, exist_ok=True)
     sem = asyncio.Semaphore(12)
     cached_count = 0
-    summary: dict[str, int] = {
+    failed_reasons: dict[str, int] = {}
+    summary: dict[str, Any] = {
         "cached_gif": 0,
         "cached_video": 0,
         "cached_static": 0,
         "upgraded_from_static": 0,
         "download_failed": 0,
+        "failed_reasons": failed_reasons,
     }
     allowed_exts = tuple(_EXT_RANK.keys())
 
@@ -296,7 +303,7 @@ async def _async_cache_cloud_previews(
         return best_ext, found_paths
 
     def _apply_local(eff: dict[str, Any], safe_id: str, ext: str) -> None:
-        local_url = f"{_MEDIA_STATIC_PATH}/cloud_previews/{safe_id}{ext}"
+        local_url = f"{_MEDIA_STATIC_PATH}/cloud_previews_v2/{safe_id}{ext}"
         if ext in (".mp4", ".webm"):
             eff["video_url"] = local_url
             eff["preview_url"] = ""
@@ -367,23 +374,32 @@ async def _async_cache_cloud_previews(
                 if existing_ext:
                     _apply_local(eff, safe_id, existing_ext)
                     cached_count += 1
+                else:
+                    eff["preview_url"] = ""
+                    eff["video_url"] = ""
                 return
 
             # Try downloading candidates in descending quality order
-            downloaded = None
+            data: bytes | None = None
+            ext = ""
+            last_reason = "net_err"
             for _, cand_url in remote_cands:
-                downloaded = await cloud.download_preview(cand_url)
-                if downloaded:
+                data, ext, last_reason = await cloud.download_preview_with_reason(cand_url)
+                if data is not None:
                     break
 
-            if not downloaded:
+            if data is None:
                 summary["download_failed"] += 1
+                failed_reasons[last_reason] = failed_reasons.get(last_reason, 0) + 1
                 if existing_ext:
                     _apply_local(eff, safe_id, existing_ext)
                     cached_count += 1
+                else:
+                    # Clear unreachable remote URLs so panel renders live procedural <canvas>
+                    eff["preview_url"] = ""
+                    eff["video_url"] = ""
                 return
 
-            data, ext = downloaded
             if existing_ext and existing_rank == 1 and _EXT_RANK.get(ext, 0) >= 3:
                 summary["upgraded_from_static"] += 1
             try:
