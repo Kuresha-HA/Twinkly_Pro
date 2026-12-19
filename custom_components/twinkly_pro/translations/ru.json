@@ -35,6 +35,7 @@
     },
     "error": {
       "cannot_connect": "Не удалось подключиться к гирлянде Twinkly по указанному IP-адресу.",
+      "invalid_host": "Недопустимый IP-адрес или хост. Укажите только IPv4/IPv6 или имя хоста без http://, порта и пути.",
       "unknown": "Произошла непредвиденная ошибка."
     },
     "abort": {
@@ -51,8 +52,7 @@
         "description": "Настройка встроенной боковой панели 'Twinkly Studio' и учетной записи облака Twinkly.",
         "data": {
           "enable_panel": "Показывать панель 'Twinkly Studio' в боковом меню Home Assistant",
-          "cloud_email": "Email аккаунта Twinkly Cloud (необязательно)",
-          "cloud_password": "Пароль аккаунта Twinkly Cloud (необязательно)"
+          "cloud_email": "Email аккаунта Twinkly Cloud (необязательно)"
         }
       }
     }

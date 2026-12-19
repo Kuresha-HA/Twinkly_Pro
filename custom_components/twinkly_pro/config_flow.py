@@ -49,6 +49,7 @@ from .twinkly_client import (
     TwinklyCloudClient,
     TwinklyError,
     async_probe_discovered_host,
+    is_valid_device_host,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -156,37 +157,25 @@ class TwinklyProConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     def _clear_stale_flows(self) -> None:
-        """Abort any stale or interrupted config flows for this domain so user is never blocked."""
+        """Abort any stale or interrupted user-initiated config flows for this domain."""
         for progress in self.hass.config_entries.flow.async_progress_by_handler(DOMAIN):
             flow_id = progress.get("flow_id")
-            if flow_id and flow_id != self.flow_id:
+            source = progress.get("context", {}).get("source")
+            if flow_id and flow_id != self.flow_id and source == "user":
                 try:
                     self.hass.config_entries.flow.async_abort(flow_id)
                 except Exception:
                     pass
 
     def _collect_ha_discovered_hosts(self) -> list[str]:
-        """Collect any hosts already seen by HA Zeroconf/DHCP or existing Twinkly entries."""
+        """Collect any hosts already seen by HA Zeroconf/DHCP via public API."""
         extra_hosts: list[str] = []
-        # 1. Check public flow progress context dictionaries for twinkly_pro only
         for progress in self.hass.config_entries.flow.async_progress_by_handler(DOMAIN):
             ctx = progress.get("context", {})
             for key in ("host", "ip"):
                 val = ctx.get(key)
                 if isinstance(val, str) and val and val not in extra_hosts:
                     extra_hosts.append(val)
-
-        # 2. Check internal flow objects for active twinkly_pro zeroconf discoveries only
-        raw_progress = getattr(self.hass.config_entries.flow, "_progress", {})
-        if isinstance(raw_progress, dict):
-            for flow_obj in raw_progress.values():
-                if getattr(flow_obj, "handler", None) != DOMAIN:
-                    continue
-                for attr in ("_host", "_discovered_host", "host"):
-                    val = getattr(flow_obj, attr, None)
-                    if isinstance(val, str) and val and val not in extra_hosts:
-                        extra_hosts.append(val)
-
         return extra_hosts
 
     # -------------------------------------------------------------------------
@@ -362,15 +351,18 @@ class TwinklyProConfigFlow(ConfigFlow, domain=DOMAIN):
                     )
                 return self.async_abort(reason="manual_skipped")
 
-            session = async_get_clientsession(self.hass)
-            probed = await async_probe_discovered_host(host=host, session=session)
-            if not probed:
-                errors["base"] = "cannot_connect"
+            if not is_valid_device_host(host):
+                errors[CONF_HOST] = "invalid_host"
             else:
-                self._queued_devices.append(probed)
-                return await self._async_finalize_selected_devices(
-                    self._queued_devices
-                )
+                session = async_get_clientsession(self.hass)
+                probed = await async_probe_discovered_host(host=host, session=session)
+                if not probed:
+                    errors["base"] = "cannot_connect"
+                else:
+                    self._queued_devices.append(probed)
+                    return await self._async_finalize_selected_devices(
+                        self._queued_devices
+                    )
 
         schema = vol.Schema(
             {
@@ -388,27 +380,8 @@ class TwinklyProConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     # -------------------------------------------------------------------------
-    # Background batch import & Zeroconf / DHCP auto-discovery
+    # Zeroconf / DHCP auto-discovery
     # -------------------------------------------------------------------------
-
-    async def async_step_import_batch(
-        self, import_data: dict[str, Any]
-    ) -> ConfigFlowResult:
-        """Handle automatic creation of additional selected devices from Step 2."""
-        mac = str(import_data.get(CONF_MAC, "")).lower()
-        host = str(import_data.get(CONF_HOST, ""))
-        unique_id = mac or host
-        await self.async_set_unique_id(unique_id, raise_on_progress=False)
-        self._abort_if_unique_id_configured(updates={CONF_HOST: host})
-
-        name = str(import_data.get(CONF_DEVICE_NAME, "Twinkly"))
-        leds = int(import_data.get(CONF_NUM_LEDS, 0))
-        comp = str(import_data.get(CONF_COMPOSITION_NAME, ""))
-        title = f"{name} [{comp}]" if comp and comp != name else name
-        if leds:
-            title = f"{title} ({leds} LED)"
-
-        return self.async_create_entry(title=title, data=import_data)
 
     def _update_configured_device_host(self, mac_id: str, host: str) -> None:
         """Update IP address of an already-configured device in multi-device or single-device entries and refresh its coordinator."""

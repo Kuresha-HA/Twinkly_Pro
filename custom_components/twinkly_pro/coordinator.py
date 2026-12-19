@@ -7,7 +7,6 @@ from datetime import timedelta
 import logging
 import time
 from typing import Any
-import uuid
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -40,7 +39,6 @@ from .twinkly_client import (
     TwinklyRealtimeStreamer,
     async_discover_lan_hosts,
     async_probe_discovered_host,
-    compile_custom_frames_movie,
     compile_procedural_movie,
     compute_layout_hash,
     normalize_fit_mode,
@@ -148,7 +146,7 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
             bytes_per_led=4 if profile == "RGBW" else 3,
         )
         sync = SyncInfo(
-            mode="master" if group_uid else "none",
+            mode="none",
             group_uid=group_uid,
         )
         layout = DeviceLayout(
@@ -159,12 +157,12 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         return TwinklyDeviceSnapshot(
             host=self.host,
             gestalt=gestalt,
-            fw_version="2.1.2" if (is_music and self.host) else "offline",
-            mode="music" if (is_music and self.host) else "off",
+            fw_version="offline",
+            mode="off",
             sync=sync,
             layout=layout,
             capabilities=DeviceCapabilities.from_gestalt(gestalt),
-            online=bool(is_music and self.host),
+            online=False,
         )
 
     @property
@@ -557,6 +555,16 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         await asyncio.gather(*(c.async_request_refresh() for c in targets))
         return cleared
 
+    async def async_leave_sync_group(self) -> None:
+        """Stop any active RT stream and remove this controller from its sync group."""
+        if not self.host:
+            return
+        async with self._cmd_lock:
+            if self.streamer.is_streaming:
+                await self.streamer.stop()
+            await self.client.set_sync(mode="none")
+        await self.async_request_refresh()
+
     async def async_step_music_driver(self, step: int = 1) -> None:
         """Cycle to next (+1) or previous (-1) music preset on Twinkly Music dongle."""
         snap = self.data
@@ -564,7 +572,8 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
             return
         drivers = snap.music.drivers
         if not drivers:
-            await self.client.set_music_enabled(True)
+            async with self._cmd_lock:
+                await self.client.set_music_enabled(True)
             await self.async_request_refresh()
             return
         ids = [d.id for d in drivers]
@@ -731,40 +740,6 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
                 fps=fps,
                 leds_per_frame=gestalt.number_of_led,
                 unique_id=uid,
-                activate=activate,
-            )
-            target._force_catalog_refresh = True
-        await target.async_request_refresh()
-        return movie_id
-
-    async def async_upload_custom_frames_movie(
-        self,
-        name: str,
-        frames_rgb: list[list[list[int]]],
-        fps: int = 20,
-        activate: bool = True,
-    ) -> int:
-        """Compile custom RGB frames sent from Twinkly Studio UI and upload to flash."""
-        target = self.get_target_coordinator(strict=True)
-        if not target.host:
-            raise TwinklyError("Device is offline (no IP address)")
-        async with target._cmd_lock:
-            if target.streamer.is_streaming:
-                await target.streamer.stop()
-
-            gestalt = await target.client.get_gestalt()
-            raw_bytes, frames_count = compile_custom_frames_movie(
-                frames_rgb,
-                bytes_per_led=gestalt.bytes_per_led,
-                expected_led_count=gestalt.number_of_led or None,
-            )
-            movie_id = await target.client.upload_movie(
-                name=name,
-                raw_frames=raw_bytes,
-                frames_number=frames_count,
-                fps=fps,
-                leds_per_frame=gestalt.number_of_led,
-                unique_id=str(uuid.uuid4()),
                 activate=activate,
             )
             target._force_catalog_refresh = True

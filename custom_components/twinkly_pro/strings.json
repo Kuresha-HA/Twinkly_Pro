@@ -35,6 +35,7 @@
     },
     "error": {
       "cannot_connect": "Failed to connect to the Twinkly device at the specified IP address.",
+      "invalid_host": "Invalid IP address or hostname. Enter a bare IPv4/IPv6 address or hostname without scheme, port, or path.",
       "unknown": "Unexpected error occurred."
     },
     "abort": {
@@ -51,8 +52,7 @@
         "description": "Configure the embedded Twinkly Studio web panel and optional Twinkly Cloud credentials.",
         "data": {
           "enable_panel": "Show 'Twinkly Studio' panel in Home Assistant sidebar",
-          "cloud_email": "Twinkly Cloud Email (optional)",
-          "cloud_password": "Twinkly Cloud Password (optional)"
+          "cloud_email": "Twinkly Cloud Email (optional)"
         }
       }
     }

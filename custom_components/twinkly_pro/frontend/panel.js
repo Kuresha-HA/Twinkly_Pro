@@ -115,6 +115,8 @@ class TwinklyProPanel extends HTMLElement {
     this._visibleTiles = new Set();
     this._tileObserver = null;
     this._videoObserver = null;
+    this._busy = new Set();
+    this._searchTimer = null;
   }
 
   set hass(hass) {
@@ -141,6 +143,10 @@ class TwinklyProPanel extends HTMLElement {
     if (this._tileObserver) {
       this._tileObserver.disconnect();
       this._tileObserver = null;
+    }
+    if (this._searchTimer) {
+      clearTimeout(this._searchTimer);
+      this._searchTimer = null;
     }
     if (this._videoObserver) {
       this._videoObserver.disconnect();
@@ -174,8 +180,31 @@ class TwinklyProPanel extends HTMLElement {
 
   _safeUrl(val) {
     const s = String(val || "").trim();
-    if (/^https?:\/\//i.test(s) || s.startsWith("/twinkly_pro_media/")) return s;
+    if (
+      /^https?:\/\//i.test(s) ||
+      s.startsWith("/api/twinkly_pro/media/") ||
+      s.startsWith("/twinkly_pro_media/")
+    ) {
+      return s;
+    }
     return "";
+  }
+
+  _setBusy(key, isBusy, selectors = []) {
+    if (isBusy) this._busy.add(key);
+    else this._busy.delete(key);
+    const root = this.shadowRoot;
+    if (!root) return;
+    selectors.forEach((sel) => {
+      const el = root.querySelector(sel);
+      if (el) el.disabled = isBusy;
+    });
+  }
+
+  _safeGradient(val) {
+    const s = String(val || "").trim();
+    if (/^linear-gradient\([a-zA-Z0-9#%,.\s-]+\)$/.test(s)) return s;
+    return "linear-gradient(135deg,#6366f1,#ec4899)";
   }
 
   _updateStatus(msg, type = "info") {
@@ -227,7 +256,7 @@ class TwinklyProPanel extends HTMLElement {
     this._updateStatus("Загрузка Twinkly Studio...", "info");
     try {
       const res = await this._hass.callWS({ type: "twinkly_pro/get_state" });
-      this._version = res.version || "0.6.0";
+      this._version = res.version || "0.9.0";
       this._devices = res.devices || [];
       this._presets = res.presets || {};
       this._musicPresets = res.music_presets || [];
@@ -300,6 +329,10 @@ class TwinklyProPanel extends HTMLElement {
       fit_mode: fitMode,
     };
 
+    const busyKey = targetMode === "upload" ? "upload" : "rt";
+    if (this._busy.has(busyKey)) return;
+    const busySels = targetMode === "upload" ? ["#btn-preview-upload", "#btn-upload-movie"] : ["#btn-preview-rt", "#btn-start-rt"];
+    this._setBusy(busyKey, true, busySels);
     this._updateStatus(
       targetMode === "rt"
         ? `Запуск Live UDP (${FIT_MODE_SHORT[fitMode]})...`
@@ -330,11 +363,15 @@ class TwinklyProPanel extends HTMLElement {
       this._renderContent();
     } catch (err) {
       this._updateStatus(`Ошибка: ${err.message || err}`, "error");
+    } finally {
+      this._setBusy(busyKey, false, busySels);
     }
   }
 
   async _precompileEffects(effectIds = null, entryIds = null) {
-    if (!this._hass) return;
+    if (!this._hass || this._busy.has("precompile")) return;
+    const busySels = ["#btn-precompile-all", "#btn-preview-cache"];
+    this._setBusy("precompile", true, busySels);
     this._updateStatus("Предкомпиляция эффектов в кэш (3 режима маппинга)...", "info");
     try {
       const msg = { type: "twinkly_pro/precompile_effects" };
@@ -350,11 +387,15 @@ class TwinklyProPanel extends HTMLElement {
       this._renderContent();
     } catch (err) {
       this._updateStatus(`Ошибка кэширования: ${err.message || err}`, "error");
+    } finally {
+      this._setBusy("precompile", false, busySels);
     }
   }
 
   async _runCloudSync(email = "", password = "", precompile = false) {
-    if (!this._hass) return;
+    if (!this._hass || this._busy.has("cloud_sync")) return;
+    const busySels = ["#btn-cld-refresh", "#btn-cld-login"];
+    this._setBusy("cloud_sync", true, busySels);
     this._updateStatus("Синхронизация каталога с облаком Twinkly...", "info");
     try {
       const res = await this._hass.callWS({
@@ -378,6 +419,8 @@ class TwinklyProPanel extends HTMLElement {
       this._renderContent();
     } catch (err) {
       this._updateStatus(`Ошибка облака: ${err.message || err}`, "error");
+    } finally {
+      this._setBusy("cloud_sync", false, busySels);
     }
   }
 
@@ -578,6 +621,10 @@ class TwinklyProPanel extends HTMLElement {
       this._tileObserver.disconnect();
       this._tileObserver = null;
     }
+    if (this._searchTimer) {
+      clearTimeout(this._searchTimer);
+      this._searchTimer = null;
+    }
     if (this._videoObserver) {
       this._videoObserver.disconnect();
       this._videoObserver = null;
@@ -642,7 +689,7 @@ class TwinklyProPanel extends HTMLElement {
       }
     }
 
-    // Graceful fallback: replace any broken <img> / <video> with a live procedural <canvas>
+    // Graceful fallback: replace any broken <img> / <video> (tiles, packs, and main preview) with a live <canvas>
     const mediaEls = this.shadowRoot?.querySelectorAll(
       ".eff-preview-wrap img[data-fb-preset], .eff-preview-wrap video[data-fb-preset], .pack-thumbs img[data-fb-preset], .pack-thumbs video[data-fb-preset]"
     ) || [];
@@ -662,6 +709,20 @@ class TwinklyProPanel extends HTMLElement {
         else this._visibleTiles.add(c);
       }, { once: true });
     });
+
+    const mainMedia = this.shadowRoot?.querySelector(".preview-media-box video, .preview-media-box img");
+    if (mainMedia && !mainMedia.dataset.fbBound) {
+      mainMedia.dataset.fbBound = "1";
+      mainMedia.addEventListener("error", () => {
+        const box = mainMedia.closest(".preview-media-box");
+        if (!box) return;
+        const c = document.createElement("canvas");
+        c.id = "led-preview-canvas";
+        c.width = 160;
+        c.height = 160;
+        box.replaceWith(c);
+      }, { once: true });
+    }
   }
 
   _drawLedCanvas(now) {
@@ -998,12 +1059,6 @@ class TwinklyProPanel extends HTMLElement {
         .eff-dot-fav { position: absolute; top: 6px; right: 6px; font-size: 12px; color: #facc15; text-shadow: 0 1px 4px #000; }
         .preview-sticky { position: sticky; top: 14px; }
         .diag-pre { background: #0a0714; border: 1px solid #2b2244; border-radius: 10px; padding: 10px; font-family: monospace; font-size: 11px; color: #c4b5fd; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
-        .eff-overlay-top { position: absolute; top: 6px; left: 6px; right: 6px; display: flex; justify-content: space-between; align-items: flex-start; gap: 4px; pointer-events: none; }
-        .eff-fav { pointer-events: auto; background: rgba(13,10,26,0.72); border: none; color: #fff; border-radius: 50%; width: 26px; height: 26px; cursor: pointer; font-size: 13px; }
-        .eff-body { padding: 10px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
-        .eff-title { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .eff-tags { display: flex; flex-wrap: wrap; gap: 4px; }
-        .eff-actions { display: flex; gap: 5px; margin-top: auto; flex-wrap: wrap; }
 
         .pack-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
         .pack-card {
@@ -1545,7 +1600,7 @@ class TwinklyProPanel extends HTMLElement {
                 .slice(0, 4)
                 .map((eid) => this._gallery.find((g) => g.id === eid))
                 .filter(Boolean);
-              const safeGrad = String(p.accent_gradient || "linear-gradient(135deg,#1e1b4b,#7c3aed)").replace(/[;"<>]/g, "");
+              const safeGrad = this._safeGradient(p.accent_gradient);
               return `
                 <div class="pack-card" style="background:${safeGrad};" data-open-pack="${this._esc(p.id)}">
                   <div class="pack-thumbs">
@@ -2024,12 +2079,18 @@ class TwinklyProPanel extends HTMLElement {
       }
     });
     root.querySelector("#btn-imp-submit")?.addEventListener("click", async () => {
+      if (this._busy.has("import_media")) return;
       const fileInp = root.querySelector("#imp-file");
       const file = fileInp?.files?.[0];
       if (!file) { this._updateStatus("Выберите файл для импорта", "error"); return; }
       const name = root.querySelector("#imp-name")?.value?.trim() || file.name.replace(/\.[^.]+$/, "").slice(0, 32) || "Imported";
       const fps = Math.max(5, Math.min(30, parseInt(root.querySelector("#imp-fps")?.value, 10) || 15));
-      await this._importMediaFile(file, name, fps);
+      this._setBusy("import_media", true, ["#btn-imp-submit"]);
+      try {
+        await this._importMediaFile(file, name, fps);
+      } finally {
+        this._setBusy("import_media", false, ["#btn-imp-submit"]);
+      }
     });
 
     root.querySelector("#btn-confirm-del")?.addEventListener("click", () => {
@@ -2189,13 +2250,57 @@ class TwinklyProPanel extends HTMLElement {
       this._callControl("set_timer", { time_on: onS, time_off: offS });
     });
 
-    // Gallery
+    // Gallery (debounced partial grid re-render to avoid Shadow DOM teardown lag on typing)
+    const renderGalleryGridOnly = () => {
+      const grid = root.querySelector(".gallery-grid");
+      if (!grid) {
+        this._renderContent();
+        return;
+      }
+      const items = this._getFilteredGallery(dev);
+      grid.innerHTML = items.length
+        ? items
+            .map((item) => {
+              const isFav = this._favorites.has(item.id);
+              const safeVideo = this._safeUrl(item.video_url);
+              const safePreview = this._safeUrl(item.preview_url);
+              const hasCache = Boolean((dev?.cached_effects?.[item.id] || []).length);
+              const rstyle = item.render_style || "";
+              const fbAttrs = `data-fb-preset="${this._esc(item.preset)}" data-fb-style="${this._esc(rstyle)}" data-fb-params="${this._tileParamsAttr(item)}"`;
+              return `
+                <div class="eff-tile ${this._previewEffectId === item.id ? "preview-active" : ""}" data-gallery-preview="${this._esc(item.id)}" title="${this._esc(item.description || item.name)}">
+                  <div class="eff-preview-wrap">
+                    ${
+                      safeVideo
+                        ? `<video data-video-src="${this._esc(safeVideo)}" loop muted playsinline preload="none" ${fbAttrs}></video>`
+                        : safePreview
+                        ? `<img src="${this._esc(safePreview)}" alt="${this._esc(item.name)}" loading="lazy" ${fbAttrs} />`
+                        : `<canvas width="88" height="88" data-tile-preset="${this._esc(item.preset)}" data-tile-style="${this._esc(rstyle)}" data-tile-params="${this._tileParamsAttr(item)}"></canvas>`
+                    }
+                    ${isFav ? `<span class="eff-dot-fav">★</span>` : ""}
+                    ${hasCache ? `<span class="eff-dot-cache" title="В кэше (${(dev.cached_effects[item.id] || []).length}/3)"></span>` : ""}
+                  </div>
+                  <div class="eff-label">${this._esc(item.name)}</div>
+                </div>`;
+            })
+            .join("")
+        : `<p style="color:#9c92b8; font-size:13px;">Ничего не найдено по выбранным фильтрам.</p>`;
+      grid.querySelectorAll("[data-gallery-preview]").forEach((el) =>
+        el.addEventListener("click", () => {
+          const t = loadTpl(el.getAttribute("data-gallery-preview"));
+          if (t) {
+            this._updateStatus(`Предпросмотр: ${t.name}`, "info");
+            this._renderContent();
+          }
+        })
+      );
+      this._attachTileObserver();
+    };
+
     root.querySelector("#gal-search")?.addEventListener("input", (e) => {
       this._gallerySearch = e.target.value;
-      const pos = e.target.selectionStart;
-      this._renderContent();
-      const inp = this.shadowRoot?.querySelector("#gal-search");
-      if (inp) { inp.focus(); try { inp.setSelectionRange(pos, pos); } catch {} }
+      if (this._searchTimer) clearTimeout(this._searchTimer);
+      this._searchTimer = setTimeout(renderGalleryGridOnly, 140);
     });
     root.querySelectorAll("[data-gal-sub]").forEach((btn) =>
       btn.addEventListener("click", () => { this._gallerySubTab = btn.getAttribute("data-gal-sub"); this._renderContent(); })
@@ -2240,12 +2345,6 @@ class TwinklyProPanel extends HTMLElement {
       const ids = this._getFilteredGallery().map((i) => i.id);
       this._precompileEffects(ids);
     });
-    root.querySelectorAll("[data-fav-id]").forEach((btn) =>
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        this._studioDataAction("toggle_favorite", { effect_id: btn.getAttribute("data-fav-id") });
-      })
-    );
 
     const loadTpl = (id) => {
       const tpl = this._gallery.find((g) => g.id === id);
@@ -2264,25 +2363,12 @@ class TwinklyProPanel extends HTMLElement {
       return tpl;
     };
     root.querySelectorAll("[data-gallery-preview]").forEach((el) =>
-      el.addEventListener("click", (e) => {
-        if (e.target.closest("[data-fav-id]")) return;
+      el.addEventListener("click", () => {
         const t = loadTpl(el.getAttribute("data-gallery-preview"));
         if (t) {
           this._updateStatus(`Предпросмотр: ${t.name}`, "info");
           this._renderContent();
         }
-      })
-    );
-    root.querySelectorAll("[data-gallery-rt]").forEach((btn) =>
-      btn.addEventListener("click", () => {
-        const t = loadTpl(btn.getAttribute("data-gallery-rt"));
-        if (t) this._applyStudioEffect("rt", t);
-      })
-    );
-    root.querySelectorAll("[data-gallery-upload]").forEach((btn) =>
-      btn.addEventListener("click", () => {
-        const t = loadTpl(btn.getAttribute("data-gallery-upload"));
-        if (t) this._applyStudioEffect("upload", t);
       })
     );
 

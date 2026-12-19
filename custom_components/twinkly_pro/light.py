@@ -236,6 +236,11 @@ class TwinklyProLight(CoordinatorEntity[TwinklyProCoordinator], LightEntity):
             bri_100 = max(1, round((bri_255 / 255.0) * 100))
             await self.coordinator.async_set_brightness(bri_100)
 
+        if ATTR_EFFECT in kwargs:
+            effect_str = str(kwargs[ATTR_EFFECT])
+            await self._async_apply_effect_string(effect_str)
+            return
+
         if ATTR_COLOR_TEMP_KELVIN in kwargs and caps.supports_color_mode:
             kelvin = max(1800, min(6500, int(kwargs[ATTR_COLOR_TEMP_KELVIN])))
             # Convert 1800K..6500K to Amber (R), Warm White (G), Cold White (B)
@@ -254,11 +259,6 @@ class TwinklyProLight(CoordinatorEntity[TwinklyProCoordinator], LightEntity):
         if ATTR_RGB_COLOR in kwargs and caps.supports_color_mode:
             r, g, b = kwargs[ATTR_RGB_COLOR]
             await self.coordinator.async_set_color(r, g, b)
-            return
-
-        if ATTR_EFFECT in kwargs:
-            effect_str = str(kwargs[ATTR_EFFECT])
-            await self._async_apply_effect_string(effect_str)
             return
 
         # Default turn on if currently off

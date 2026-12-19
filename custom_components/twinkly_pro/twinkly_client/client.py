@@ -286,7 +286,13 @@ class TwinklyClient:
                 try:
                     result = await resp.json(content_type=None)
                 except Exception:
-                    return {"code": 1000}
+                    raw_text = (await resp.text()).strip()
+                    if not raw_text:
+                        return {"code": 1000}
+                    raise TwinklyError(
+                        f"Invalid JSON response on {method} {endpoint} ({self.host}): {raw_text[:200]}",
+                        http_status=resp.status,
+                    )
 
                 if isinstance(result, dict):
                     code = result.get("code", 1000)
@@ -335,9 +341,9 @@ class TwinklyClient:
         try:
             data = await self._request("GET", "fw/version", authenticated=False)
             self._cached_fw_version = str(data.get("version", "0.0.0"))
+            return self._cached_fw_version
         except TwinklyError:
-            self._cached_fw_version = "unknown"
-        return self._cached_fw_version
+            return "unknown"
 
     async def set_device_name(self, name: str) -> None:
         """Update the friendly device name stored on the controller."""
@@ -625,11 +631,13 @@ class TwinklyClient:
                 "frames_number": int(frames_number),
                 "fps": int(fps),
             }
+            new_movie_id: int | None = None
             try:
                 meta_resp = await self._request(
                     "POST", "movies/new", json_data=meta_payload
                 )
-                new_movie_id = int(meta_resp.get("id", 0))
+                if isinstance(meta_resp, dict) and meta_resp.get("id") is not None:
+                    new_movie_id = int(meta_resp["id"])
             except (TwinklyConnectionError, TwinklyAuthError):
                 raise
             except TwinklyError as err:
@@ -670,12 +678,15 @@ class TwinklyClient:
         self._last_catalog_refresh = 0.0
 
         if activate:
-            try:
-                await self.set_current_movie(new_movie_id, switch_mode=True)
-            except TwinklyError:
+            if new_movie_id is not None:
+                try:
+                    await self.set_current_movie(new_movie_id, switch_mode=True)
+                except TwinklyError:
+                    await self.set_mode("movie")
+            else:
                 await self.set_mode("movie")
 
-        return new_movie_id
+        return new_movie_id if new_movie_id is not None else 0
 
     async def delete_all_movies(self) -> None:
         """Delete all movies from controller flash memory (frees up space)."""

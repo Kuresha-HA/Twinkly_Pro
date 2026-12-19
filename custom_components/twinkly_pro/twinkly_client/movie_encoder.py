@@ -195,18 +195,18 @@ def _hsv_to_rgb_bytes(h: float, s: float, v: float, bytes_per_led: int = 3) -> b
     b = max(0, min(255, int(b_f * 255)))
     if bytes_per_led == 4:
         w = int(min(r, g, b) * (1.0 - s) * 0.5)
-        return bytes((r, g, b, w))
+        return bytes((w, r, g, b))
     return bytes((r, g, b))
 
 
 def _rgb_bytes(r: float, g: float, b: float, bytes_per_led: int = 3, w: float = 0) -> bytes:
-    """Clamp RGB(W) floats to bytes."""
+    """Clamp RGB(W) floats to bytes (Twinkly RGBW wire order is W, R, G, B)."""
     ri = max(0, min(255, int(r)))
     gi = max(0, min(255, int(g)))
     bi = max(0, min(255, int(b)))
     if bytes_per_led == 4:
         wi = max(0, min(255, int(w)))
-        return bytes((ri, gi, bi, wi))
+        return bytes((wi, ri, gi, bi))
     return bytes((ri, gi, bi))
 
 
@@ -222,7 +222,7 @@ def _lerp_color(
     g = int(c1[1] + (c2[1] - c1[1]) * t_clamped)
     b = int(c1[2] + (c2[2] - c1[2]) * t_clamped)
     if bytes_per_led == 4:
-        return bytes((r, g, b, 0))
+        return bytes((0, r, g, b))
     return bytes((r, g, b))
 
 
@@ -1052,7 +1052,7 @@ def compile_procedural_movie(
     hasher.update(raw_bytes)
     meta_blob = json.dumps(
         {
-            "v": 3,
+            "v": 4,
             "preset": preset,
             "fit_mode": effective_fit,
             "fps": clean_fps,
@@ -1085,6 +1085,22 @@ def compile_2d_grid_movie(
         raise ValueError(f"Too many frames ({len(frames_grid)} > {MAX_FRAMES})")
     if bytes_per_led not in (3, 4):
         raise ValueError(f"Unsupported bytes_per_led={bytes_per_led}; expected 3 or 4")
+
+    max_grid_dim = 64
+    max_total_grid_pixels = 120 * 64 * 64
+    total_grid_pixels = 0
+    for f_idx, grid in enumerate(frames_grid):
+        gh = len(grid)
+        if gh > max_grid_dim:
+            raise ValueError(f"Grid height {gh} at frame {f_idx} exceeds limit {max_grid_dim}")
+        gw = len(grid[0]) if gh > 0 else 0
+        if gw > max_grid_dim:
+            raise ValueError(f"Grid width {gw} at frame {f_idx} exceeds limit {max_grid_dim}")
+        total_grid_pixels += gh * gw
+        if total_grid_pixels > max_total_grid_pixels:
+            raise ValueError(
+                f"Total grid pixels ({total_grid_pixels}) exceed safety limit ({max_total_grid_pixels})"
+            )
 
     effective_fit = normalize_fit_mode(fit_mode, "stretch")
     mapped = map_coordinates(coordinates, fit_mode=effective_fit)
@@ -1165,7 +1181,7 @@ def compile_custom_frames_movie(
             b = max(0, min(255, int(pixel[2]))) if len(pixel) > 2 else 0
             if bytes_per_led == 4:
                 w = max(0, min(255, int(pixel[3]))) if len(pixel) > 3 else 0
-                buf.extend((r, g, b, w))
+                buf.extend((w, r, g, b))
             else:
                 buf.extend((r, g, b))
     return bytes(buf), len(frames_rgb)

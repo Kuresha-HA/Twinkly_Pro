@@ -13,8 +13,11 @@ from typing import TYPE_CHECKING, Any
 import uuid
 
 from .const import (
+    ALL_MODES,
     BUILTIN_EFFECT_PRESETS,
+    CONF_CLOUD_EMAIL,
     CONF_DEVICES,
+    CONF_ENABLE_PANEL,
     CONF_HOST,
     CONF_MAC,
     DOMAIN,
@@ -44,11 +47,13 @@ from .twinkly_client import (
     MIN_DURATION,
     MIN_FPS,
     SyncInfo,
+    TwinklyCloudAuthError,
     TwinklyCloudClient,
     TwinklyMovieCache,
     compile_2d_grid_movie,
     compute_layout_hash,
     normalize_fit_mode,
+    resolve_safe_media_path,
     validate_effect_params,
 )
 
@@ -59,9 +64,11 @@ if TYPE_CHECKING:
     from .twinkly_client import DeviceCapabilities
 
 try:
+    from aiohttp import web
     import voluptuous as vol
-    from homeassistant.components import panel_custom, websocket_api
-    from homeassistant.components.http import StaticPathConfig
+    from homeassistant.components import frontend, panel_custom, websocket_api
+    from homeassistant.components.http import HomeAssistantView, StaticPathConfig
+    from homeassistant.components.http.auth import async_sign_path
     from homeassistant.const import Platform
     from homeassistant.helpers.aiohttp_client import async_get_clientsession
     from homeassistant.helpers.event import async_track_time_interval
@@ -85,8 +92,14 @@ _STUDIO_STORAGE_KEY = f"{DOMAIN}_studio"
 _CLOUD_AUTH_STORAGE_KEY = f"{DOMAIN}_cloud_auth"
 _MAX_USER_SCENES = 20
 _CLOUD_SYNC_INTERVAL = timedelta(hours=24)
-_MEDIA_STATIC_PATH = "/twinkly_pro_media"
+_MEDIA_API_PREFIX = "/api/twinkly_pro/media"
+_LEGACY_MEDIA_STATIC_PATH = "/twinkly_pro_media"
 _MAX_IMPORT_BYTES = 6 * 1024 * 1024  # 6 MB safety budget for imported GIF/WebP/MP4 previews
+_MAX_IMPORT_B64_CHARS = int(_MAX_IMPORT_BYTES * 1.45) + 256
+_MAX_GRID_FRAMES = 120
+_MAX_GRID_DIM = 64
+_MAX_GRID_TOTAL_PIXELS = _MAX_GRID_FRAMES * 48 * 48
+_SIGNED_URL_TTL = timedelta(hours=12)
 _ALLOWED_MEDIA_MIME_EXT: dict[str, str] = {
     "image/gif": ".gif",
     "image/png": ".png",
@@ -102,6 +115,8 @@ def _default_domain_data() -> dict[str, Any]:
         "coordinators": {},
         "entry_coordinators": {},
         "forwarded_entries": set(),
+        "static_registered": False,
+        "media_view_registered": False,
         "panel_registered": False,
         "ws_registered": False,
         "stores_loaded": False,
@@ -260,6 +275,85 @@ def _preview_url_ext(url: str) -> str:
     return ""
 
 
+async def _async_cache_stats(
+    hass: HomeAssistant, movie_cache: TwinklyMovieCache | None
+) -> dict[str, Any]:
+    """Fetch movie cache stats without blocking the event loop."""
+    if movie_cache is None:
+        return {}
+    return await hass.async_add_executor_job(movie_cache.stats)
+
+
+def _normalize_media_url(url: str) -> str:
+    """Normalize legacy /twinkly_pro_media/ URLs to the authenticated /api/twinkly_pro/media/ view."""
+    clean = str(url or "").strip()
+    if clean.startswith(f"{_LEGACY_MEDIA_STATIC_PATH}/"):
+        return f"{_MEDIA_API_PREFIX}/{clean[len(_LEGACY_MEDIA_STATIC_PATH) + 1:]}"
+    return clean
+
+
+def _sign_media_url(hass: HomeAssistant, connection: Any, url: str) -> str:
+    """Sign local /api/twinkly_pro/media/ URLs for the active authenticated WS session."""
+    norm = _normalize_media_url(url)
+    if not norm.startswith(f"{_MEDIA_API_PREFIX}/"):
+        return norm
+    clean_path = norm.split("?", 1)[0].split("#", 1)[0]
+    if not _HAS_HA:
+        return clean_path
+    try:
+        return async_sign_path(
+            hass,
+            clean_path,
+            _SIGNED_URL_TTL,
+            refresh_token_id=getattr(connection, "refresh_token_id", None),
+        )
+    except Exception:
+        return clean_path
+
+
+def _sign_gallery_for_connection(
+    hass: HomeAssistant, connection: Any, gallery: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Return shallow-copied gallery items with signed private media URLs."""
+    out: list[dict[str, Any]] = []
+    for item in gallery:
+        if not isinstance(item, dict):
+            continue
+        p_url = str(item.get("preview_url") or "")
+        v_url = str(item.get("video_url") or "")
+        if p_url.startswith((f"{_MEDIA_API_PREFIX}/", f"{_LEGACY_MEDIA_STATIC_PATH}/")) or v_url.startswith(
+            (f"{_MEDIA_API_PREFIX}/", f"{_LEGACY_MEDIA_STATIC_PATH}/")
+        ):
+            copied = dict(item)
+            if p_url:
+                copied["preview_url"] = _sign_media_url(hass, connection, p_url)
+            if v_url:
+                copied["video_url"] = _sign_media_url(hass, connection, v_url)
+            out.append(copied)
+        else:
+            out.append(item)
+    return out
+
+
+def _delete_orphan_media_files(media_root: Path, effect_id: str) -> int:
+    """Delete any uploaded media files matching a safe custom/media effect_id."""
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(effect_id or ""))
+    if not safe_id or safe_id != effect_id:
+        return 0
+    if not media_root.exists():
+        return 0
+    removed = 0
+    for ext in (*_ALLOWED_MEDIA_MIME_EXT.values(), ".jpeg"):
+        candidate = resolve_safe_media_path(media_root, f"{safe_id}{ext}")
+        if candidate is not None:
+            try:
+                candidate.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 async def _async_cache_cloud_previews(
     hass: HomeAssistant,
     cloud: TwinklyCloudClient,
@@ -268,10 +362,14 @@ async def _async_cache_cloud_previews(
     """Download and cache full-color RGB Twinkly Cloud previews locally into cloud_previews_v2."""
     media_root = Path(hass.config.path(".storage", "twinkly_pro_media"))
     old_preview_dir = media_root / "cloud_previews"
-    if old_preview_dir.exists():
-        await hass.async_add_executor_job(shutil.rmtree, old_preview_dir, True)
     preview_dir = media_root / "cloud_previews_v2"
-    preview_dir.mkdir(parents=True, exist_ok=True)
+
+    def _prepare_preview_dirs() -> None:
+        if old_preview_dir.exists():
+            shutil.rmtree(old_preview_dir, ignore_errors=True)
+        preview_dir.mkdir(parents=True, exist_ok=True)
+
+    await hass.async_add_executor_job(_prepare_preview_dirs)
     sem = asyncio.Semaphore(12)
     cached_count = 0
     failed_reasons: dict[str, int] = {}
@@ -303,7 +401,7 @@ async def _async_cache_cloud_previews(
         return best_ext, found_paths
 
     def _apply_local(eff: dict[str, Any], safe_id: str, ext: str) -> None:
-        local_url = f"{_MEDIA_STATIC_PATH}/cloud_previews_v2/{safe_id}{ext}"
+        local_url = f"{_MEDIA_API_PREFIX}/cloud_previews_v2/{safe_id}{ext}"
         if ext in (".mp4", ".webm"):
             eff["video_url"] = local_url
             eff["preview_url"] = ""
@@ -344,7 +442,7 @@ async def _async_cache_cloud_previews(
             eff.get("remote_preview_url"),
         ):
             u = str(raw_u or "").strip()
-            if not u or u.startswith("/twinkly_pro_media/"):
+            if not u or u.startswith((f"{_MEDIA_API_PREFIX}/", f"{_LEGACY_MEDIA_STATIC_PATH}/")):
                 continue
             if not u.startswith(("http://", "https://")):
                 continue
@@ -470,15 +568,22 @@ async def _async_get_or_compile_cloud_movie(
 
     cloud = TwinklyCloudClient(session=async_get_clientsession(hass))
     cloud.set_token(token)
-    raw_bytes, frames_count, out_fps, compiled_id = await cloud.compile_cloud_effect(
-        source_uuid=source_uuid,
-        coordinates=layout.coordinates,
-        led_profile=profile,
-        fps=req_fps,
-        fit_mode=clean_fit,
-        layout_source=layout.source or "2d",
-        cloud_type=cloud_type,
-    )
+    try:
+        raw_bytes, frames_count, out_fps, compiled_id = await cloud.compile_cloud_effect(
+            source_uuid=source_uuid,
+            coordinates=layout.coordinates,
+            led_profile=profile,
+            fps=req_fps,
+            fit_mode=clean_fit,
+            layout_source=layout.source or "2d",
+            cloud_type=cloud_type,
+        )
+    except TwinklyCloudAuthError as auth_err:
+        domain_data["cloud_auth"]["token"] = ""
+        await _async_save_cloud_auth(hass)
+        raise RuntimeError(
+            "Срок действия токена Twinkly Cloud истёк. Войдите снова через ☁️ Облако."
+        ) from auth_err
     uid = compiled_id or str(uuid.uuid4())
     if movie_cache is not None and cache_key:
         await hass.async_add_executor_job(
@@ -534,6 +639,22 @@ async def _async_run_cloud_sync(
         }
 
     result = await cloud.fetch_cloud_effects_catalog(verbose_log=True)
+    if result.get("token_expired"):
+        auth_state["token"] = ""
+        await _async_save_cloud_auth(hass)
+        return {
+            "authenticated": False,
+            "token_expired": True,
+            "email": auth_state.get("email", ""),
+            "last_sync": domain_data["studio_data"].get("last_cloud_sync", ""),
+            "cloud_effects_count": len(domain_data["studio_data"].get("cloud_effects", [])),
+            "cloud_packs_count": len(domain_data["studio_data"].get("cloud_packs", [])),
+            "cloud_scenes_count": len(domain_data["studio_data"].get("cloud_scenes", [])),
+            "cached_previews": 0,
+            "diagnostics": result.get("diagnostics", {}),
+            "message": "Срок действия токена Twinkly Cloud истёк. Войдите снова.",
+        }
+
     studio = domain_data["studio_data"]
     studio["cloud_effects"] = result.get("cloud_effects", [])
     studio["cloud_packs"] = result.get("cloud_packs", [])
@@ -669,7 +790,7 @@ async def _async_precompile_effects(
         "devices_processed": len(target_coords),
         "effects_processed": len(selected_effects),
         "compiled_variants": compiled_variants,
-        "cache_stats": movie_cache.stats(),
+        "cache_stats": await _async_cache_stats(hass, movie_cache),
     }
 
 
@@ -1020,6 +1141,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _async_register_services(hass)
     _async_register_websocket_api(hass)
     await _async_register_studio_panel(hass)
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     # Schedule daily 24h cloud effects sync (once per HA instance)
     if domain_data.get("cloud_sync_unsub") is None:
@@ -1071,6 +1193,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             unsub = domain_data.pop("cloud_sync_unsub", None)
             if callable(unsub):
                 unsub()
+            if domain_data.get("panel_registered"):
+                try:
+                    frontend.async_remove_panel(hass, PANEL_URL_PATH)
+                except Exception as err:
+                    _LOGGER.debug("Failed removing Twinkly Studio panel: %s", err)
+                domain_data["panel_registered"] = False
             for svc in (
                 SERVICE_SET_MODE,
                 SERVICE_UPLOAD_GENERATED_MOVIE,
@@ -1188,24 +1316,136 @@ def _async_register_services(hass: HomeAssistant) -> None:
             precompile=bool(call.data.get("precompile", False)),
         )
 
-    hass.services.async_register(DOMAIN, SERVICE_SET_MODE, handle_set_mode)
+    preset_validator = vol.In(list(BUILTIN_EFFECT_PRESETS.keys()))
+    fit_validator = vol.In(list(VALID_FIT_MODES))
+
     hass.services.async_register(
-        DOMAIN, SERVICE_UPLOAD_GENERATED_MOVIE, handle_upload_generated_movie
-    )
-    hass.services.async_register(DOMAIN, SERVICE_SET_PLAYLIST, handle_set_playlist)
-    hass.services.async_register(
-        DOMAIN, SERVICE_START_RT_EFFECT, handle_start_rt_effect
-    )
-    hass.services.async_register(DOMAIN, SERVICE_STOP_RT_EFFECT, handle_stop_rt_effect)
-    hass.services.async_register(
-        DOMAIN, SERVICE_CONFIGURE_SYNC_GROUP, handle_configure_sync_group
-    )
-    hass.services.async_register(DOMAIN, SERVICE_APPLY_SCENE, handle_apply_scene)
-    hass.services.async_register(
-        DOMAIN, SERVICE_DELETE_ALL_EFFECTS, handle_delete_all_effects
+        DOMAIN,
+        SERVICE_SET_MODE,
+        handle_set_mode,
+        schema=vol.Schema(
+            {
+                vol.Optional("entry_id"): str,
+                vol.Required("mode"): vol.In(ALL_MODES),
+            }
+        ),
     )
     hass.services.async_register(
-        DOMAIN, SERVICE_SYNC_CLOUD_CATALOG, handle_sync_cloud_catalog
+        DOMAIN,
+        SERVICE_UPLOAD_GENERATED_MOVIE,
+        handle_upload_generated_movie,
+        schema=vol.Schema(
+            {
+                vol.Optional("entry_id"): str,
+                vol.Optional("name", default="Studio Effect"): vol.All(
+                    str, vol.Length(min=1, max=32)
+                ),
+                vol.Required("preset"): preset_validator,
+                vol.Optional("duration_seconds", default=6.0): vol.All(
+                    vol.Coerce(float), vol.Range(min=MIN_DURATION, max=MAX_DURATION)
+                ),
+                vol.Optional("fps", default=20): vol.All(
+                    vol.Coerce(int), vol.Range(min=MIN_FPS, max=MAX_FPS)
+                ),
+                vol.Optional("fit_mode", default="stretch"): fit_validator,
+                vol.Optional("primary_color", default="#ff007f"): str,
+                vol.Optional("secondary_color", default="#00e5ff"): str,
+                vol.Optional("tertiary_color", default="#7c00ff"): str,
+                vol.Optional("speed", default=1.0): vol.All(
+                    vol.Coerce(float), vol.Range(min=0.1, max=5.0)
+                ),
+                vol.Optional("scale", default=1.0): vol.All(
+                    vol.Coerce(float), vol.Range(min=0.2, max=5.0)
+                ),
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_PLAYLIST,
+        handle_set_playlist,
+        schema=vol.Schema(
+            {
+                vol.Optional("entry_id"): str,
+                vol.Required("entries"): [
+                    vol.Schema(
+                        {
+                            vol.Required("unique_id"): vol.All(
+                                str, vol.Length(min=1, max=128)
+                            ),
+                            vol.Optional("duration", default=30): vol.All(
+                                vol.Coerce(int), vol.Range(min=1, max=3600)
+                            ),
+                        },
+                        extra=vol.ALLOW_EXTRA,
+                    )
+                ],
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_START_RT_EFFECT,
+        handle_start_rt_effect,
+        schema=vol.Schema(
+            {
+                vol.Optional("entry_id"): str,
+                vol.Required("preset"): preset_validator,
+                vol.Optional("fps", default=25): vol.All(
+                    vol.Coerce(int), vol.Range(min=MIN_FPS, max=MAX_FPS)
+                ),
+                vol.Optional("fit_mode", default="stretch"): fit_validator,
+                vol.Optional("primary_color", default="#ff007f"): str,
+                vol.Optional("secondary_color", default="#00e5ff"): str,
+                vol.Optional("speed", default=1.0): vol.All(
+                    vol.Coerce(float), vol.Range(min=0.1, max=5.0)
+                ),
+                vol.Optional("scale", default=1.0): vol.All(
+                    vol.Coerce(float), vol.Range(min=0.2, max=5.0)
+                ),
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_STOP_RT_EFFECT,
+        handle_stop_rt_effect,
+        schema=vol.Schema({vol.Optional("entry_id"): str}),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_CONFIGURE_SYNC_GROUP,
+        handle_configure_sync_group,
+        schema=vol.Schema(
+            {
+                vol.Required("master_entry_id"): str,
+                vol.Optional("slave_entry_ids", default=[]): [str],
+                vol.Optional("compat_mode", default=False): bool,
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_APPLY_SCENE,
+        handle_apply_scene,
+        schema=vol.Schema({vol.Required("scene_id"): vol.All(str, vol.Length(min=1))}),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_DELETE_ALL_EFFECTS,
+        handle_delete_all_effects,
+        schema=vol.Schema(
+            {
+                vol.Optional("entry_id"): str,
+                vol.Optional("include_group", default=False): bool,
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SYNC_CLOUD_CATALOG,
+        handle_sync_cloud_catalog,
+        schema=vol.Schema({vol.Optional("precompile", default=False): bool}),
     )
 
 
@@ -1346,49 +1586,103 @@ async def _async_configure_group_internal(
 # -----------------------------------------------------------------------------
 
 
-async def _async_register_studio_panel(hass: HomeAssistant) -> None:
-    """Register static frontend assets and the Twinkly Studio sidebar panel."""
+if _HAS_HA:
+
+    class TwinklyProMediaView(HomeAssistantView):
+        """Authenticated HTTP view serving cached cloud previews and user-imported media."""
+
+        url = f"{_MEDIA_API_PREFIX}/{{subpath:.+}}"
+        name = "api:twinkly_pro:media"
+        requires_auth = True
+
+        def __init__(self, hass: HomeAssistant) -> None:
+            self.hass = hass
+
+        async def get(self, request: web.Request, subpath: str) -> web.StreamResponse:
+            media_root = Path(self.hass.config.path(".storage", "twinkly_pro_media"))
+            target = await self.hass.async_add_executor_job(
+                resolve_safe_media_path, media_root, subpath
+            )
+            if target is None:
+                return web.Response(status=404)
+            return web.FileResponse(
+                target,
+                headers={
+                    "Cache-Control": "private, max-age=3600",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """React to ConfigEntry OptionsFlow updates (panel visibility, cloud email)."""
+    domain_data = await _async_ensure_stores_loaded(hass)
+    opt_email = entry.options.get(CONF_CLOUD_EMAIL)
+    if isinstance(opt_email, str) and opt_email.strip() != domain_data["cloud_auth"].get("email", ""):
+        domain_data["cloud_auth"]["email"] = opt_email.strip()
+        await _async_save_cloud_auth(hass)
+    await _async_sync_panel_registration(hass)
+
+
+async def _async_sync_panel_registration(hass: HomeAssistant) -> None:
+    """Ensure static JS assets, authenticated media view, and optional sidebar panel match options."""
     domain_data = _ensure_domain_data(hass)
-    if domain_data.get("panel_registered"):
-        return
 
-    frontend_dir = Path(__file__).parent / "frontend"
-    media_dir = Path(hass.config.path(".storage", "twinkly_pro_media"))
-    media_dir.mkdir(parents=True, exist_ok=True)
-    await hass.http.async_register_static_paths(
-        [
-            StaticPathConfig(
-                PANEL_STATIC_PATH,
-                str(frontend_dir),
-                cache_headers=False,
-            ),
-            StaticPathConfig(
-                _MEDIA_STATIC_PATH,
-                str(media_dir),
-                cache_headers=True,
-            ),
-        ]
-    )
+    if not domain_data.get("static_registered"):
+        frontend_dir = Path(__file__).parent / "frontend"
+        await hass.http.async_register_static_paths(
+            [
+                StaticPathConfig(
+                    PANEL_STATIC_PATH,
+                    str(frontend_dir),
+                    cache_headers=False,
+                ),
+            ]
+        )
+        domain_data["static_registered"] = True
 
-    await panel_custom.async_register_panel(
-        hass,
-        webcomponent_name="twinkly-pro-panel",
-        frontend_url_path=PANEL_URL_PATH,
-        sidebar_title=PANEL_TITLE,
-        sidebar_icon=PANEL_ICON,
-        module_url=f"{PANEL_STATIC_PATH}/panel.js?v={VERSION}",
-        embed_iframe=False,
-        require_admin=False,
-    )
-    domain_data["panel_registered"] = True
+    if _HAS_HA and not domain_data.get("media_view_registered"):
+        media_dir = Path(hass.config.path(".storage", "twinkly_pro_media"))
+        await hass.async_add_executor_job(
+            lambda: media_dir.mkdir(parents=True, exist_ok=True)
+        )
+        hass.http.register_view(TwinklyProMediaView(hass))
+        domain_data["media_view_registered"] = True
+
+    entries = hass.config_entries.async_entries(DOMAIN)
+    want_panel = any(bool(e.options.get(CONF_ENABLE_PANEL, True)) for e in entries)
+    if want_panel and not domain_data.get("panel_registered"):
+        await panel_custom.async_register_panel(
+            hass,
+            webcomponent_name="twinkly-pro-panel",
+            frontend_url_path=PANEL_URL_PATH,
+            sidebar_title=PANEL_TITLE,
+            sidebar_icon=PANEL_ICON,
+            module_url=f"{PANEL_STATIC_PATH}/panel.js?v={VERSION}",
+            embed_iframe=False,
+            require_admin=False,
+        )
+        domain_data["panel_registered"] = True
+    elif not want_panel and domain_data.get("panel_registered"):
+        try:
+            frontend.async_remove_panel(hass, PANEL_URL_PATH)
+        except Exception as err:
+            _LOGGER.debug("Failed removing Twinkly Studio panel: %s", err)
+        domain_data["panel_registered"] = False
 
 
-def _serialize_coordinator(
+async def _async_register_studio_panel(hass: HomeAssistant) -> None:
+    """Register static frontend assets, authenticated media view, and the Twinkly Studio panel."""
+    await _async_sync_panel_registration(hass)
+
+
+async def _async_serialize_coordinator(
+    hass: HomeAssistant,
     entry_id: str,
     coord: TwinklyProCoordinator,
     movie_cache: TwinklyMovieCache | None = None,
 ) -> dict[str, Any]:
-    """Serialize a coordinator's full device snapshot for the Twinkly Studio web panel."""
+    """Serialize a coordinator's full device snapshot without blocking the event loop."""
     snap = coord.data
     if not snap:
         return {
@@ -1402,7 +1696,9 @@ def _serialize_coordinator(
     if movie_cache is not None and snap.layout.coordinates and not coord.is_music_dongle:
         lh = compute_layout_hash(snap.layout.coordinates)
         mac = snap.gestalt.mac or coord.coord_id
-        cached_effects = movie_cache.list_cached_effect_keys(mac, lh)
+        cached_effects = await hass.async_add_executor_job(
+            movie_cache.list_cached_effect_keys, mac, lh
+        )
 
     return {
         "entry_id": entry_id,
@@ -1503,18 +1799,20 @@ def _serialize_coordinator(
     }
 
 
-def _serialize_cloud_status(domain_data: dict[str, Any]) -> dict[str, Any]:
-    """Return non-secret cloud sync metadata (never exposes Bearer token)."""
+def _serialize_cloud_status(
+    domain_data: dict[str, Any], *, is_admin: bool = True
+) -> dict[str, Any]:
+    """Return non-secret cloud sync metadata (hides email and diagnostics from non-admins)."""
     auth = domain_data.get("cloud_auth", {})
     studio = domain_data.get("studio_data", {})
     return {
         "authenticated": bool(auth.get("token")),
-        "email": str(auth.get("email") or ""),
+        "email": str(auth.get("email") or "") if is_admin else "",
         "last_sync": str(studio.get("last_cloud_sync") or ""),
         "cloud_effects_count": len(studio.get("cloud_effects") or []),
         "cloud_packs_count": len(studio.get("cloud_packs") or []),
         "cloud_scenes_count": len(studio.get("cloud_scenes") or []),
-        "diagnostics": studio.get("cloud_diagnostics") or {},
+        "diagnostics": (studio.get("cloud_diagnostics") or {}) if is_admin else {},
     }
 
 
@@ -1564,25 +1862,30 @@ if _HAS_HA:
         domain_data = await _async_ensure_stores_loaded(hass)
         movie_cache: TwinklyMovieCache | None = domain_data.get("movie_cache")
         coordinators = _sync_active_coordinators(hass)
+        is_admin = bool(getattr(getattr(connection, "user", None), "is_admin", True))
         devices = [
-            _serialize_coordinator(entry_id, coord, movie_cache=movie_cache)
+            await _async_serialize_coordinator(hass, entry_id, coord, movie_cache=movie_cache)
             for entry_id, coord in coordinators.items()
         ]
         studio = domain_data["studio_data"]
+        signed_gallery = _sign_gallery_for_connection(
+            hass, connection, _build_merged_gallery(domain_data)
+        )
         connection.send_result(
             msg["id"],
             {
                 "version": VERSION,
+                "is_admin": is_admin,
                 "devices": devices,
                 "presets": BUILTIN_EFFECT_PRESETS,
                 "music_presets": list(MUSIC_PRESET_KEYS),
-                "gallery": _build_merged_gallery(domain_data),
+                "gallery": signed_gallery,
                 "packs": _build_merged_packs(domain_data),
                 "tags": _build_merged_tags(domain_data),
                 "favorites": list(studio.get("favorites") or []),
                 "scenes": list(studio.get("user_scenes") or []),
-                "cloud_status": _serialize_cloud_status(domain_data),
-                "cache_stats": movie_cache.stats() if movie_cache else {},
+                "cloud_status": _serialize_cloud_status(domain_data, is_admin=is_admin),
+                "cache_stats": await _async_cache_stats(hass, movie_cache),
             },
         )
 
@@ -1610,7 +1913,7 @@ if _HAS_HA:
 
         action = msg["action"]
         payload = msg.get("payload", {})
-        if action in ("delete_all_movies", "rename_device") and not _require_admin_user(
+        if action in ("delete_all_movies", "rename_device", "set_timer") and not _require_admin_user(
             connection, msg["id"]
         ):
             return
@@ -1666,11 +1969,11 @@ if _HAS_HA:
                     msg["id"],
                     {
                         "cleared_devices": cleared,
-                        "device": _serialize_coordinator(
-                            coord.coord_id, coord, movie_cache=movie_cache
+                        "device": await _async_serialize_coordinator(
+                            hass, coord.coord_id, coord, movie_cache=movie_cache
                         ),
                         "devices": [
-                            _serialize_coordinator(eid, c, movie_cache=movie_cache)
+                            await _async_serialize_coordinator(hass, eid, c, movie_cache=movie_cache)
                             for eid, c in coordinators.items()
                         ],
                     },
@@ -1688,8 +1991,8 @@ if _HAS_HA:
             connection.send_result(
                 msg["id"],
                 {
-                    "device": _serialize_coordinator(
-                        coord.coord_id, coord, movie_cache=movie_cache
+                    "device": await _async_serialize_coordinator(
+                        hass, coord.coord_id, coord, movie_cache=movie_cache
                     )
                 },
             )
@@ -1724,7 +2027,8 @@ if _HAS_HA:
         msg: dict[str, Any],
     ) -> None:
         """Start live UDP RT effect or compile/serve-from-cache & upload movie to flash."""
-        if msg["target_mode"] == "upload" and not _require_admin_user(
+        is_cloud_eff = str(msg.get("effect_id") or "").startswith("cloud_")
+        if (msg["target_mode"] == "upload" or is_cloud_eff) and not _require_admin_user(
             connection, msg["id"]
         ):
             return
@@ -1778,6 +2082,17 @@ if _HAS_HA:
                         label=msg["name"][:32],
                     )
                 else:
+                    if target.data and target.data.movies:
+                        max_cap = int(getattr(target.data.movies, "max_capacity", 0) or 0)
+                        avail = int(getattr(target.data.movies, "available_frames", 0) or 0)
+                        if max_cap > 0 and frames_count > max_cap:
+                            raise ValueError(
+                                f"Эффект требует {frames_count} кадров, что превышает полную память контроллера ({max_cap}). Попробуйте режим Live UDP."
+                            )
+                        if avail > 0 and frames_count > avail:
+                            raise ValueError(
+                                f"Недостаточно свободной памяти на гирлянде: нужно {frames_count} кадров, свободно {avail}. Удалите старые эффекты или используйте Live UDP."
+                            )
                     async with target._cmd_lock:
                         if target.streamer.is_streaming:
                             await target.streamer.stop()
@@ -1801,23 +2116,17 @@ if _HAS_HA:
                     layout = await target.client.get_layout()
                     lh = compute_layout_hash(layout.coordinates)
                     mac = (gestalt.mac or target.coord_id).lower()
-                    for meta_k, meta_v in list(getattr(movie_cache, "_index", {}).items()):
-                        if (
-                            str(meta_v.get("mac", "")).lower() == mac
-                            and str(meta_v.get("layout_hash", "")) == lh
-                            and str(meta_v.get("effect_id", "")) == str(effect_id)
-                            and str(meta_v.get("fit_mode", "")) == fit_mode
-                        ):
-                            cached_match = await hass.async_add_executor_job(movie_cache.get, meta_k)
-                            if cached_match is not None:
-                                await target.async_start_rt_raw_frames(
-                                    raw_frames=cached_match.raw_bytes,
-                                    frames_count=cached_match.frames_number,
-                                    fps=cached_match.fps,
-                                    label=msg["name"][:32],
-                                )
-                                streamed_media = True
-                            break
+                    cached_match = await hass.async_add_executor_job(
+                        movie_cache.find_by_effect, mac, lh, str(effect_id), fit_mode
+                    )
+                    if cached_match is not None:
+                        await target.async_start_rt_raw_frames(
+                            raw_frames=cached_match.raw_bytes,
+                            frames_count=cached_match.frames_number,
+                            fps=cached_match.fps,
+                            label=msg["name"][:32],
+                        )
+                        streamed_media = True
                 if not streamed_media:
                     await coord.async_start_rt_effect(
                         preset=msg["preset"],
@@ -1834,17 +2143,9 @@ if _HAS_HA:
                         layout = await target.client.get_layout()
                         lh = compute_layout_hash(layout.coordinates)
                         mac = gestalt.mac or target.coord_id
-                        # Look up any cached variant matching (mac, lh, effect_id, fit_mode)
-                        cached_match = None
-                        for meta_k, meta_v in list(getattr(movie_cache, "_index", {}).items()):
-                            if (
-                                str(meta_v.get("mac", "")).lower() == mac.lower()
-                                and str(meta_v.get("layout_hash", "")) == lh
-                                and str(meta_v.get("effect_id", "")) == str(effect_id)
-                                and str(meta_v.get("fit_mode", "")) == fit_mode
-                            ):
-                                cached_match = await hass.async_add_executor_job(movie_cache.get, meta_k)
-                                break
+                        cached_match = await hass.async_add_executor_job(
+                            movie_cache.find_by_effect, mac, lh, str(effect_id), fit_mode
+                        )
                         if cached_match is not None:
                             if target.streamer.is_streaming:
                                 await target.streamer.stop()
@@ -1878,10 +2179,10 @@ if _HAS_HA:
                 msg["id"],
                 {
                     "movie_id": movie_id,
-                    "device": _serialize_coordinator(
-                        coord.coord_id, coord, movie_cache=movie_cache
+                    "device": await _async_serialize_coordinator(
+                        hass, coord.coord_id, coord, movie_cache=movie_cache
                     ),
-                    "cache_stats": movie_cache.stats() if movie_cache else {},
+                    "cache_stats": await _async_cache_stats(hass, movie_cache),
                 },
             )
         except Exception as err:
@@ -1914,7 +2215,7 @@ if _HAS_HA:
             movie_cache: TwinklyMovieCache | None = domain_data.get("movie_cache")
             coordinators = _sync_active_coordinators(hass)
             res["devices"] = [
-                _serialize_coordinator(eid, c, movie_cache=movie_cache)
+                await _async_serialize_coordinator(hass, eid, c, movie_cache=movie_cache)
                 for eid, c in coordinators.items()
             ]
             connection.send_result(msg["id"], res)
@@ -1952,11 +2253,13 @@ if _HAS_HA:
                 msg["id"],
                 {
                     "summary": summary,
-                    "cloud_status": _serialize_cloud_status(domain_data),
-                    "gallery": _build_merged_gallery(domain_data),
+                    "cloud_status": _serialize_cloud_status(domain_data, is_admin=True),
+                    "gallery": _sign_gallery_for_connection(
+                        hass, connection, _build_merged_gallery(domain_data)
+                    ),
                     "packs": _build_merged_packs(domain_data),
                     "tags": _build_merged_tags(domain_data),
-                    "cache_stats": movie_cache.stats() if movie_cache else {},
+                    "cache_stats": await _async_cache_stats(hass, movie_cache),
                 },
             )
         except Exception as err:
@@ -1981,6 +2284,15 @@ if _HAS_HA:
         studio = domain_data["studio_data"]
         action = msg["action"]
         payload = msg.get("payload", {})
+        if action in (
+            "toggle_favorite",
+            "save_custom_effect",
+            "delete_custom_effect",
+            "save_scene",
+            "delete_scene",
+            "clear_cache",
+        ) and not _require_admin_user(connection, msg["id"]):
+            return
 
         try:
             if action == "toggle_favorite":
@@ -2027,7 +2339,12 @@ if _HAS_HA:
                 await _async_save_studio_data(hass)
                 connection.send_result(
                     msg["id"],
-                    {"effect": new_eff, "gallery": _build_merged_gallery(domain_data)},
+                    {
+                        "effect": new_eff,
+                        "gallery": _sign_gallery_for_connection(
+                            hass, connection, _build_merged_gallery(domain_data)
+                        ),
+                    },
                 )
                 return
 
@@ -2040,8 +2357,24 @@ if _HAS_HA:
                 ]
                 studio["custom_effects"] = customs
                 await _async_save_studio_data(hass)
+                if eid:
+                    media_root = Path(hass.config.path(".storage", "twinkly_pro_media"))
+                    await hass.async_add_executor_job(
+                        _delete_orphan_media_files, media_root, eid
+                    )
+                    movie_cache = domain_data.get("movie_cache")
+                    if movie_cache is not None:
+                        await hass.async_add_executor_job(movie_cache.delete_effect, eid)
                 connection.send_result(
-                    msg["id"], {"gallery": _build_merged_gallery(domain_data)}
+                    msg["id"],
+                    {
+                        "gallery": _sign_gallery_for_connection(
+                            hass, connection, _build_merged_gallery(domain_data)
+                        ),
+                        "cache_stats": await _async_cache_stats(
+                            hass, domain_data.get("movie_cache")
+                        ),
+                    },
                 )
                 return
 
@@ -2102,25 +2435,27 @@ if _HAS_HA:
                 movie_cache = domain_data.get("movie_cache")
                 coordinators = _sync_active_coordinators(hass)
                 res["devices"] = [
-                    _serialize_coordinator(eid, c, movie_cache=movie_cache)
+                    await _async_serialize_coordinator(hass, eid, c, movie_cache=movie_cache)
                     for eid, c in coordinators.items()
                 ]
                 connection.send_result(msg["id"], res)
                 return
 
             if action == "clear_cache":
-                if not _require_admin_user(connection, msg["id"]):
-                    return
                 movie_cache = domain_data.get("movie_cache")
-                cleared = movie_cache.clear_all() if movie_cache else 0
+                cleared = (
+                    await hass.async_add_executor_job(movie_cache.clear_all)
+                    if movie_cache
+                    else 0
+                )
                 coordinators = _sync_active_coordinators(hass)
                 connection.send_result(
                     msg["id"],
                     {
                         "cleared": cleared,
-                        "cache_stats": movie_cache.stats() if movie_cache else {},
+                        "cache_stats": await _async_cache_stats(hass, movie_cache),
                         "devices": [
-                            _serialize_coordinator(eid, c, movie_cache=movie_cache)
+                            await _async_serialize_coordinator(hass, eid, c, movie_cache=movie_cache)
                             for eid, c in coordinators.items()
                         ],
                     },
@@ -2183,8 +2518,8 @@ if _HAS_HA:
             connection.send_result(
                 msg["id"],
                 {
-                    "device": _serialize_coordinator(
-                        target.coord_id, target, movie_cache=movie_cache
+                    "device": await _async_serialize_coordinator(
+                        hass, target.coord_id, target, movie_cache=movie_cache
                     )
                 },
             )
@@ -2237,22 +2572,40 @@ if _HAS_HA:
                 ext = _ALLOWED_MEDIA_MIME_EXT.get(mime)
                 if not ext:
                     raise ValueError(f"Неподдерживаемый формат файла: {mime}")
-                raw_media = base64.b64decode(b64_part)
+                if len(b64_part) > _MAX_IMPORT_B64_CHARS:
+                    raise ValueError("Файл превышает лимит 6 МБ")
+                raw_media = await hass.async_add_executor_job(
+                    base64.b64decode, b64_part, None, True
+                )
                 if len(raw_media) > _MAX_IMPORT_BYTES:
                     raise ValueError(f"Файл превышает лимит 6 МБ ({len(raw_media)} байт)")
                 media_dir = Path(hass.config.path(".storage", "twinkly_pro_media"))
-                media_dir.mkdir(parents=True, exist_ok=True)
                 out_path = media_dir / f"{eff_id}{ext}"
-                await hass.async_add_executor_job(out_path.write_bytes, raw_media)
-                served_url = f"{_MEDIA_STATIC_PATH}/{eff_id}{ext}"
+
+                def _write_import() -> None:
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    out_path.write_bytes(raw_media)
+
+                await hass.async_add_executor_job(_write_import)
+                served_url = f"{_MEDIA_API_PREFIX}/{eff_id}{ext}"
                 if ext in (".mp4", ".webm"):
                     video_url = served_url
                 else:
                     preview_url = served_url
 
             frames_grid = msg.get("frames_grid") or []
-            if len(frames_grid) > 120:
-                raise ValueError("Слишком много кадров (макс. 120)")
+            if len(frames_grid) > _MAX_GRID_FRAMES:
+                raise ValueError(f"Слишком много кадров (макс. {_MAX_GRID_FRAMES})")
+            total_pixels = 0
+            for f_idx, grid in enumerate(frames_grid):
+                if not isinstance(grid, list) or not (1 <= len(grid) <= _MAX_GRID_DIM):
+                    raise ValueError(f"Недопустимая высота сетки на кадре {f_idx} (1..{_MAX_GRID_DIM})")
+                row_len = len(grid[0]) if isinstance(grid[0], list) else 0
+                if not (1 <= row_len <= _MAX_GRID_DIM):
+                    raise ValueError(f"Недопустимая ширина сетки на кадре {f_idx} (1..{_MAX_GRID_DIM})")
+                total_pixels += len(grid) * row_len
+                if total_pixels > _MAX_GRID_TOTAL_PIXELS:
+                    raise ValueError("Сетка анимации превышает лимит памяти")
             compiled_variants = 0
             if frames_grid:
                 coordinators = _sync_active_coordinators(hass)
@@ -2337,12 +2690,14 @@ if _HAS_HA:
                 {
                     "effect": new_eff,
                     "compiled_variants": compiled_variants,
-                    "gallery": _build_merged_gallery(domain_data),
+                    "gallery": _sign_gallery_for_connection(
+                        hass, connection, _build_merged_gallery(domain_data)
+                    ),
                     "devices": [
-                        _serialize_coordinator(eid, c, movie_cache=movie_cache)
+                        await _async_serialize_coordinator(hass, eid, c, movie_cache=movie_cache)
                         for eid, c in coordinators.items()
                     ],
-                    "cache_stats": movie_cache.stats(),
+                    "cache_stats": await _async_cache_stats(hass, movie_cache),
                 },
             )
         except Exception as err:
@@ -2380,7 +2735,7 @@ if _HAS_HA:
             )
             coordinators = _sync_active_coordinators(hass)
             devices = [
-                _serialize_coordinator(entry_id, coord, movie_cache=movie_cache)
+                await _async_serialize_coordinator(hass, entry_id, coord, movie_cache=movie_cache)
                 for entry_id, coord in coordinators.items()
             ]
             connection.send_result(msg["id"], {"group": res, "devices": devices})

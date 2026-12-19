@@ -11,6 +11,7 @@ from .cloud import (
     CURATED_EFFECT_PACKS,
     CURATED_GALLERY_TEMPLATES,
     CloudAccountResult,
+    TwinklyCloudAuthError,
     TwinklyCloudClient,
 )
 from .discovery import (
@@ -59,6 +60,7 @@ from .movie_encoder import (
     validate_movie_timing,
 )
 from .rt_udp import TwinklyRealtimeStreamer
+from .validators import is_valid_device_host, resolve_safe_media_path
 
 __all__ = [
     "ALL_GALLERY_TAGS",
@@ -92,6 +94,7 @@ __all__ = [
     "SyncInfo",
     "TwinklyAuthError",
     "TwinklyClient",
+    "TwinklyCloudAuthError",
     "TwinklyCloudClient",
     "TwinklyConnectionError",
     "TwinklyDeviceSnapshot",
@@ -107,8 +110,10 @@ __all__ = [
     "compile_procedural_movie",
     "compute_layout_hash",
     "generate_effect_frame",
+    "is_valid_device_host",
     "map_coordinates",
     "normalize_fit_mode",
+    "resolve_safe_media_path",
     "validate_effect_params",
     "validate_movie_timing",
 ]

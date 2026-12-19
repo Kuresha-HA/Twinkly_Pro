@@ -23,6 +23,11 @@ from .discovery import (
 
 _LOGGER = logging.getLogger(__name__)
 
+
+class TwinklyCloudAuthError(RuntimeError):
+    """Raised when Twinkly Cloud rejects the Bearer token (HTTP 401/403)."""
+
+
 TWINKLY_CLOUD_ORIGIN = "https://api.twinkly.com"
 TWINKLY_CLOUD_BASE = f"{TWINKLY_CLOUD_ORIGIN}/v2"
 _CLOUD_USER_AGENT = "Twinkly/3.22.0 (iOS; HomeAssistant TwinklyPro)"
@@ -963,34 +968,6 @@ def _extract_token(data: Any) -> str | None:
     return None
 
 
-def _extract_id_list(raw: Any, limit: int = 3) -> list[str]:
-    """Extract up to `limit` unique object/device/user IDs from a Cloud JSON payload."""
-    found: list[str] = []
-    items: list[dict[str, Any]] = []
-    if isinstance(raw, list):
-        items = [x for x in raw if isinstance(x, dict)]
-    elif isinstance(raw, dict):
-        for k in ("id", "uuid", "uid", "userId", "user_id"):
-            v = raw.get(k)
-            if v and str(v) not in found:
-                found.append(str(v))
-                if len(found) >= limit:
-                    return found
-        for k in ("data", "items", "objects", "devices", "results"):
-            sub = raw.get(k)
-            if isinstance(sub, list):
-                items.extend([x for x in sub if isinstance(x, dict)])
-    for item in items:
-        for k in ("id", "uuid", "uid"):
-            v = item.get(k)
-            if v and str(v) not in found:
-                found.append(str(v))
-                break
-        if len(found) >= limit:
-            break
-    return found
-
-
 _ALLOWED_PREVIEW_EXTS: tuple[str, ...] = (
     ".gif",
     ".webp",
@@ -1274,58 +1251,6 @@ def _is_twinkly_host(url: str) -> bool:
         or host == "illucere.com"
         or host.endswith(".illucere.com")
     )
-
-
-def _walk_candidate_records(
-    obj: Any,
-    out_effects: list[dict[str, Any]],
-    out_packs: list[dict[str, Any]],
-    depth: int = 0,
-) -> None:
-    """Recursively locate effect/movie/animation/pack dicts inside arbitrary Cloud responses."""
-    if depth > 4:
-        return
-    if isinstance(obj, list):
-        for item in obj:
-            _walk_candidate_records(item, out_effects, out_packs, depth + 1)
-        return
-    if not isinstance(obj, dict):
-        return
-
-    keys_l = {str(k).lower() for k in obj.keys()}
-    has_id = bool(keys_l & {"id", "uuid", "uniqueid", "unique_id", "uid"})
-    has_name = bool(keys_l & {"name", "title", "label"})
-    looks_like_pack = bool(keys_l & {"effect_ids", "effectids", "effects", "movies"}) and has_id and has_name
-    looks_like_effect = (
-        has_id
-        and has_name
-        and bool(
-            keys_l
-            & {
-                "previewurl", "preview_url", "videourl", "video_url",
-                "gifurl", "gif_url", "thumbnail", "thumbnailurl", "thumbnail_url",
-                "fps", "framesnumber", "frames_number", "duration", "shader",
-                "descriptors", "descriptortype", "descriptor_type", "media",
-                "asseturl", "asset_url", "animation", "packid", "pack_id",
-            }
-        )
-    )
-    if looks_like_pack and not looks_like_effect:
-        out_packs.append(obj)
-    elif looks_like_effect:
-        out_effects.append(obj)
-
-    for k, v in obj.items():
-        if isinstance(v, (dict, list)):
-            kl = str(k).lower()
-            if kl in ("effects", "movies", "animations", "gallery", "items", "data", "results", "assets", "presets", "favorites", "library"):
-                _walk_candidate_records(v, out_effects, out_packs, depth + 1)
-            elif kl in ("packs", "bundles", "collections"):
-                if isinstance(v, list):
-                    for p in v:
-                        if isinstance(p, dict):
-                            out_packs.append(p)
-                _walk_candidate_records(v, out_effects, out_packs, depth + 1)
 
 
 class TwinklyCloudClient:
@@ -1871,7 +1796,10 @@ class TwinklyCloudClient:
         ]
 
         non_zero = [s for s in probed_status.values() if s > 0]
-        auth_ok = bool(not non_zero or any(s not in (401, 403) for s in non_zero))
+        has_auth_error = any(s in (401, 403) for s in non_zero)
+        has_ok = any(s == 200 for s in non_zero)
+        token_expired = bool(has_auth_error and not has_ok)
+        auth_ok = bool(not token_expired and (not non_zero or any(s not in (401, 403) for s in non_zero)))
 
         categories_found = sorted({str(e.get("cloud_category") or "") for e in cloud_effects if e.get("cloud_category")})
         types_found = sorted({str(e.get("cloud_type") or "") for e in cloud_effects if e.get("cloud_type")})
@@ -1922,6 +1850,7 @@ class TwinklyCloudClient:
             "types_found": types_found,
             "custom_effects_sample": custom_effects_sample,
             "static_or_missing_sample": static_or_missing_sample,
+            "token_expired": token_expired,
         }
         if verbose_log:
             _LOGGER.warning(
@@ -1939,6 +1868,7 @@ class TwinklyCloudClient:
 
         return {
             "authenticated": auth_ok,
+            "token_expired": token_expired,
             "cloud_effects": cloud_effects,
             "cloud_packs": cloud_packs,
             "cloud_scenes": cloud_scenes,
@@ -2101,6 +2031,10 @@ class TwinklyCloudClient:
             headers={**headers, "Content-Type": "application/json"},
             timeout=aiohttp.ClientTimeout(total=30.0, connect=5.0, sock_read=25.0),
         ) as resp:
+            if resp.status in (401, 403):
+                raise TwinklyCloudAuthError(
+                    f"Cloud build unauthorized (HTTP {resp.status}); please sign in again"
+                )
             if resp.status not in (200, 201, 202):
                 err_txt = (await resp.text())[:240]
                 raise RuntimeError(
@@ -2124,6 +2058,10 @@ class TwinklyCloudClient:
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=15.0, connect=5.0, sock_read=12.0),
             ) as poll_resp:
+                if poll_resp.status in (401, 403):
+                    raise TwinklyCloudAuthError(
+                        f"Cloud build poll unauthorized (HTTP {poll_resp.status}); please sign in again"
+                    )
                 if poll_resp.status != 200:
                     raise RuntimeError(f"Cloud build poll failed (HTTP {poll_resp.status})")
                 poll_data = await poll_resp.json(content_type=None)
@@ -2161,6 +2099,10 @@ class TwinklyCloudClient:
                 if bresp.status == 200:
                     binary = await bresp.read()
                     break
+                if bresp.status in (401, 403):
+                    raise TwinklyCloudAuthError(
+                        f"Compiled binary download unauthorized (HTTP {bresp.status}); please sign in again"
+                    )
                 if bresp.status != 404:
                     raise RuntimeError(f"Compiled binary download failed (HTTP {bresp.status})")
 

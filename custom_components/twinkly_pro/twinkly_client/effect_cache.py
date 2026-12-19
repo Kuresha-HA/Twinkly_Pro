@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -50,37 +51,47 @@ class TwinklyMovieCache:
         self._index_path = self.cache_dir / "index.json"
         self._index: dict[str, dict[str, Any]] = {}
         self._loaded = False
+        self._lock = threading.RLock()
 
     def _ensure_dir(self) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def _load_index(self) -> None:
-        if self._loaded:
-            return
-        self._loaded = True
-        if not self._index_path.exists():
-            self._index = {}
-            return
-        try:
-            raw = json.loads(self._index_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._index = {
-                    str(k): v for k, v in raw.items() if isinstance(v, dict)
-                }
-            else:
+        with self._lock:
+            if self._loaded:
+                return
+            self._loaded = True
+            if not self._index_path.exists():
                 self._index = {}
-        except Exception as err:
-            _LOGGER.debug("Failed to load Twinkly movie cache index: %s", err)
-            self._index = {}
+                return
+            try:
+                raw = json.loads(self._index_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._index = {
+                        str(k): v for k, v in raw.items() if isinstance(v, dict)
+                    }
+                else:
+                    self._index = {}
+            except Exception as err:
+                _LOGGER.debug("Failed to load Twinkly movie cache index: %s", err)
+                self._index = {}
 
     def _save_index(self) -> None:
-        self._ensure_dir()
-        tmp = self.cache_dir / "index.json.tmp"
-        tmp.write_text(
-            json.dumps(self._index, ensure_ascii=False, indent=0),
-            encoding="utf-8",
-        )
-        os.replace(tmp, self._index_path)
+        with self._lock:
+            self._ensure_dir()
+            tmp = self.cache_dir / f"index.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                tmp.write_text(
+                    json.dumps(self._index, ensure_ascii=False, indent=0),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, self._index_path)
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
 
     @staticmethod
     def hash_params(params: dict[str, Any] | None) -> str:
@@ -113,6 +124,7 @@ class TwinklyMovieCache:
             f"{float(duration):.2f}",
             str(int(bytes_per_led)),
             str(color_profile or "RGB").upper(),
+            "v4",
         )
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
 
@@ -122,34 +134,35 @@ class TwinklyMovieCache:
 
     def get(self, key: str) -> CachedMovie | None:
         """Retrieve a cached movie by key, returning None on miss or corruption."""
-        self._load_index()
-        meta = self._index.get(key)
-        if not meta:
-            return None
-        path = self._bin_path(key)
-        if not path.exists():
-            self._index.pop(key, None)
+        with self._lock:
+            self._load_index()
+            meta = self._index.get(key)
+            if not meta:
+                return None
+            path = self._bin_path(key)
+            if not path.exists():
+                self._index.pop(key, None)
+                self._save_index()
+                return None
+            try:
+                raw_bytes = path.read_bytes()
+            except OSError:
+                return None
+            expected_size = int(meta.get("size", -1))
+            if expected_size >= 0 and len(raw_bytes) != expected_size:
+                self._remove_entry(key)
+                self._save_index()
+                return None
+            meta["last_used"] = time.time()
             self._save_index()
-            return None
-        try:
-            raw_bytes = path.read_bytes()
-        except OSError:
-            return None
-        expected_size = int(meta.get("size", -1))
-        if expected_size >= 0 and len(raw_bytes) != expected_size:
-            self._remove_entry(key)
-            self._save_index()
-            return None
-        meta["last_used"] = time.time()
-        self._save_index()
-        return CachedMovie(
-            key=key,
-            raw_bytes=raw_bytes,
-            frames_number=int(meta.get("frames_number", 0)),
-            fps=int(meta.get("fps", 20)),
-            unique_id=str(meta.get("unique_id", "")),
-            metadata=dict(meta),
-        )
+            return CachedMovie(
+                key=key,
+                raw_bytes=raw_bytes,
+                frames_number=int(meta.get("frames_number", 0)),
+                fps=int(meta.get("fps", 20)),
+                unique_id=str(meta.get("unique_id", "")),
+                metadata=dict(meta),
+            )
 
     def put(
         self,
@@ -161,35 +174,43 @@ class TwinklyMovieCache:
         metadata: dict[str, Any] | None = None,
     ) -> CachedMovie:
         """Atomically store a compiled movie buffer and enforce LRU size budget."""
-        self._load_index()
-        self._ensure_dir()
-        path = self._bin_path(key)
-        tmp_path = path.with_suffix(".bin.tmp")
-        tmp_path.write_bytes(raw_bytes)
-        os.replace(tmp_path, path)
+        with self._lock:
+            self._load_index()
+            self._ensure_dir()
+            path = self._bin_path(key)
+            tmp_path = self.cache_dir / f"{path.stem}.{os.getpid()}.{threading.get_ident()}.bin.tmp"
+            try:
+                tmp_path.write_bytes(raw_bytes)
+                os.replace(tmp_path, path)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
 
-        now = time.time()
-        entry_meta: dict[str, Any] = {
-            **(metadata or {}),
-            "frames_number": int(frames_number),
-            "fps": int(fps),
-            "unique_id": str(unique_id),
-            "size": len(raw_bytes),
-            "created_at": now,
-            "last_used": now,
-        }
-        self._index[key] = entry_meta
-        self._evict_if_needed()
-        self._save_index()
+            now = time.time()
+            entry_meta: dict[str, Any] = {
+                **(metadata or {}),
+                "frames_number": int(frames_number),
+                "fps": int(fps),
+                "unique_id": str(unique_id),
+                "size": len(raw_bytes),
+                "created_at": now,
+                "last_used": now,
+            }
+            self._index[key] = entry_meta
+            self._evict_if_needed()
+            self._save_index()
 
-        return CachedMovie(
-            key=key,
-            raw_bytes=raw_bytes,
-            frames_number=int(frames_number),
-            fps=int(fps),
-            unique_id=str(unique_id),
-            metadata=dict(entry_meta),
-        )
+            return CachedMovie(
+                key=key,
+                raw_bytes=raw_bytes,
+                frames_number=int(frames_number),
+                fps=int(fps),
+                unique_id=str(unique_id),
+                metadata=dict(entry_meta),
+            )
 
     def _remove_entry(self, key: str) -> None:
         self._index.pop(key, None)
@@ -218,20 +239,59 @@ class TwinklyMovieCache:
         self, mac: str, layout_hash: str
     ) -> dict[str, list[str]]:
         """Return `{effect_id: sorted([fit_modes...])}` cached for this device & layout."""
-        self._load_index()
+        with self._lock:
+            self._load_index()
+            mac_clean = str(mac or "").lower().strip()
+            lh_clean = str(layout_hash or "")
+            grouped: dict[str, set[str]] = {}
+            for meta in self._index.values():
+                if (
+                    str(meta.get("mac", "")).lower().strip() == mac_clean
+                    and str(meta.get("layout_hash", "")) == lh_clean
+                ):
+                    eff_id = str(meta.get("effect_id", ""))
+                    fm = str(meta.get("fit_mode", ""))
+                    if eff_id and fm:
+                        grouped.setdefault(eff_id, set()).add(fm)
+            return {eff_id: sorted(modes) for eff_id, modes in grouped.items()}
+
+    def find_by_effect(
+        self, mac: str, layout_hash: str, effect_id: str, fit_mode: str
+    ) -> CachedMovie | None:
+        """Find and return a cached movie matching (mac, layout_hash, effect_id, fit_mode)."""
         mac_clean = str(mac or "").lower().strip()
         lh_clean = str(layout_hash or "")
-        grouped: dict[str, set[str]] = {}
-        for meta in self._index.values():
-            if (
-                str(meta.get("mac", "")).lower().strip() == mac_clean
-                and str(meta.get("layout_hash", "")) == lh_clean
-            ):
-                eff_id = str(meta.get("effect_id", ""))
-                fm = str(meta.get("fit_mode", ""))
-                if eff_id and fm:
-                    grouped.setdefault(eff_id, set()).add(fm)
-        return {eff_id: sorted(modes) for eff_id, modes in grouped.items()}
+        eff_clean = str(effect_id or "")
+        fm_clean = normalize_fit_mode(fit_mode, "stretch")
+        with self._lock:
+            self._load_index()
+            for key, meta in list(self._index.items()):
+                if (
+                    str(meta.get("mac", "")).lower().strip() == mac_clean
+                    and str(meta.get("layout_hash", "")) == lh_clean
+                    and str(meta.get("effect_id", "")) == eff_clean
+                    and normalize_fit_mode(str(meta.get("fit_mode", "")), "stretch") == fm_clean
+                ):
+                    return self.get(key)
+        return None
+
+    def delete_effect(self, effect_id: str) -> int:
+        """Delete all cached movie variants associated with `effect_id`."""
+        target_id = str(effect_id or "")
+        if not target_id:
+            return 0
+        with self._lock:
+            self._load_index()
+            keys = [
+                k
+                for k, m in self._index.items()
+                if str(m.get("effect_id", "")) == target_id
+            ]
+            for k in keys:
+                self._remove_entry(k)
+            if keys:
+                self._save_index()
+            return len(keys)
 
     def compile_and_cache_all_modes(
         self,
@@ -296,41 +356,44 @@ class TwinklyMovieCache:
 
     def clear_device(self, mac: str) -> int:
         """Delete all cached entries for a specific device MAC."""
-        self._load_index()
-        target = str(mac or "").lower().strip()
-        keys = [
-            k
-            for k, m in self._index.items()
-            if str(m.get("mac", "")).lower().strip() == target
-        ]
-        for k in keys:
-            self._remove_entry(k)
-        if keys:
-            self._save_index()
-        return len(keys)
+        with self._lock:
+            self._load_index()
+            target = str(mac or "").lower().strip()
+            keys = [
+                k
+                for k, m in self._index.items()
+                if str(m.get("mac", "")).lower().strip() == target
+            ]
+            for k in keys:
+                self._remove_entry(k)
+            if keys:
+                self._save_index()
+            return len(keys)
 
     def clear_all(self) -> int:
         """Delete every cached movie file."""
-        self._load_index()
-        count = len(self._index)
-        for k in list(self._index.keys()):
-            self._remove_entry(k)
-        self._save_index()
-        return count
+        with self._lock:
+            self._load_index()
+            count = len(self._index)
+            for k in list(self._index.keys()):
+                self._remove_entry(k)
+            self._save_index()
+            return count
 
     def stats(self) -> dict[str, Any]:
         """Return summary statistics about the disk cache."""
-        self._load_index()
-        total_bytes = sum(int(m.get("size", 0)) for m in self._index.values())
-        devices = {
-            str(m.get("mac", ""))
-            for m in self._index.values()
-            if m.get("mac")
-        }
-        return {
-            "entries": len(self._index),
-            "devices": len(devices),
-            "total_bytes": total_bytes,
-            "total_mb": round(total_bytes / (1024 * 1024), 2),
-            "max_mb": round(self.max_bytes / (1024 * 1024), 1),
-        }
+        with self._lock:
+            self._load_index()
+            total_bytes = sum(int(m.get("size", 0)) for m in self._index.values())
+            devices = {
+                str(m.get("mac", ""))
+                for m in self._index.values()
+                if m.get("mac")
+            }
+            return {
+                "entries": len(self._index),
+                "devices": len(devices),
+                "total_bytes": total_bytes,
+                "total_mb": round(total_bytes / (1024 * 1024), 2),
+                "max_mb": round(self.max_bytes / (1024 * 1024), 1),
+            }

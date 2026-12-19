@@ -109,9 +109,7 @@ class TwinklyLeaveGroupButton(_TwinklyBaseButton):
 
     async def async_press(self) -> None:
         """Set sync mode to none."""
-        if self.coordinator.host:
-            await self.coordinator.client.set_sync(mode="none")
-            await self.coordinator.async_request_refresh()
+        await self.coordinator.async_leave_sync_group()
 
 
 class TwinklyNextMusicPresetButton(_TwinklyBaseButton):
