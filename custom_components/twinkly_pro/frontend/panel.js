@@ -117,6 +117,16 @@ class TwinklyProPanel extends HTMLElement {
     this._videoObserver = null;
     this._busy = new Set();
     this._searchTimer = null;
+    this._garlandSamplerCanvas = document.createElement("canvas");
+    this._garlandSamplerCanvas.width = 48;
+    this._garlandSamplerCanvas.height = 48;
+    this._garlandSamplerCtx = this._garlandSamplerCanvas.getContext("2d", {
+      willReadFrequently: true,
+    });
+    this._garlandVideoEl = null;
+    this._garlandVideoSrc = "";
+    this._garlandFramesCache = new Map();
+    this._garlandLoadingUrls = new Set();
   }
 
   set hass(hass) {
@@ -155,6 +165,13 @@ class TwinklyProPanel extends HTMLElement {
     this.shadowRoot?.querySelectorAll("video[data-video-src]").forEach((v) => {
       try { v.pause(); v.removeAttribute("src"); v.load(); } catch {}
     });
+    if (this._garlandVideoEl) {
+      try { this._garlandVideoEl.pause(); this._garlandVideoEl.removeAttribute("src"); this._garlandVideoEl.load(); } catch {}
+      this._garlandVideoEl = null;
+      this._garlandVideoSrc = "";
+    }
+    this._garlandFramesCache.clear();
+    this._garlandLoadingUrls.clear();
   }
 
   get _currentDevice() {
@@ -256,7 +273,7 @@ class TwinklyProPanel extends HTMLElement {
     this._updateStatus("Загрузка Twinkly Studio...", "info");
     try {
       const res = await this._hass.callWS({ type: "twinkly_pro/get_state" });
-      this._version = res.version || "0.9.0";
+      this._version = res.version || "0.9.1";
       this._devices = res.devices || [];
       this._presets = res.presets || {};
       this._musicPresets = res.music_presets || [];
@@ -725,6 +742,168 @@ class TwinklyProPanel extends HTMLElement {
     }
   }
 
+  _ensureGarlandMediaSampler(selTpl) {
+    const safeV = selTpl ? this._safeUrl(selTpl.video_url) : "";
+    const safeP = selTpl ? this._safeUrl(selTpl.preview_url) : "";
+
+    if (safeV) {
+      if (!this._garlandVideoEl) {
+        const v = document.createElement("video");
+        v.muted = true;
+        v.loop = true;
+        v.playsInline = true;
+        v.crossOrigin = "anonymous";
+        this._garlandVideoEl = v;
+      }
+      if (this._garlandVideoSrc !== safeV) {
+        this._garlandVideoSrc = safeV;
+        this._garlandVideoEl.src = safeV;
+        const p = this._garlandVideoEl.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
+      return;
+    }
+
+    if (this._garlandVideoEl && this._garlandVideoSrc) {
+      try {
+        this._garlandVideoEl.pause();
+        this._garlandVideoEl.removeAttribute("src");
+        this._garlandVideoEl.load();
+      } catch {}
+      this._garlandVideoSrc = "";
+    }
+
+    if (!safeP || this._garlandFramesCache.has(safeP) || this._garlandLoadingUrls.has(safeP)) {
+      return;
+    }
+
+    this._garlandLoadingUrls.add(safeP);
+    const size = 48;
+    const storeCache = (entry) => {
+      if (this._garlandFramesCache.size >= 12) {
+        const oldestKey = this._garlandFramesCache.keys().next().value;
+        if (oldestKey !== undefined) this._garlandFramesCache.delete(oldestKey);
+      }
+      this._garlandFramesCache.set(safeP, entry);
+    };
+    const loadStaticFallback = () =>
+      new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => {
+          try {
+            this._garlandSamplerCtx.clearRect(0, 0, size, size);
+            this._garlandSamplerCtx.drawImage(img, 0, 0, size, size);
+            const copy = new Uint8ClampedArray(
+              this._garlandSamplerCtx.getImageData(0, 0, size, size).data
+            );
+            storeCache({ frames: [copy], durations: [1000], totalMs: 1000, size });
+          } catch {}
+          resolve();
+        };
+        img.onerror = () => resolve();
+        img.src = safeP;
+      });
+
+    (async () => {
+      try {
+        const resp = await fetch(safeP, { credentials: "same-origin" });
+        if (!resp.ok) {
+          await loadStaticFallback();
+          return;
+        }
+        const ctype = (resp.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
+        const isAnim = ctype === "image/gif" || ctype === "image/webp" || /\.(gif|webp)(\?|$)/i.test(safeP);
+        if (typeof ImageDecoder === "function" && isAnim) {
+          const buf = await resp.arrayBuffer();
+          const mimeType = ctype.startsWith("image/") ? ctype : (/\.webp(\?|$)/i.test(safeP) ? "image/webp" : "image/gif");
+          const decoder = new ImageDecoder({ data: buf, type: mimeType });
+          try {
+            await decoder.tracks.ready;
+            const track = decoder.tracks.selectedTrack;
+            const maxFrames = Math.min(90, Math.max(1, Number(track?.frameCount) || 90));
+            const frames = [];
+            const durations = [];
+            let totalMs = 0;
+            for (let fi = 0; fi < maxFrames; fi++) {
+              let result;
+              try {
+                result = await decoder.decode({ frameIndex: fi });
+              } catch {
+                break;
+              }
+              const vf = result.image;
+              try {
+                this._garlandSamplerCtx.clearRect(0, 0, size, size);
+                this._garlandSamplerCtx.drawImage(vf, 0, 0, size, size);
+                frames.push(
+                  new Uint8ClampedArray(
+                    this._garlandSamplerCtx.getImageData(0, 0, size, size).data
+                  )
+                );
+                const durMs = Math.max(30, Math.min(1000, Math.round((Number(vf.duration) || 80000) / 1000)));
+                durations.push(durMs);
+                totalMs += durMs;
+              } finally {
+                if (typeof vf.close === "function") vf.close();
+              }
+            }
+            if (frames.length > 0) {
+              storeCache({ frames, durations, totalMs: Math.max(1, totalMs), size });
+              return;
+            }
+          } finally {
+            try { decoder.close(); } catch {}
+          }
+        }
+        await loadStaticFallback();
+      } catch {
+        await loadStaticFallback();
+      } finally {
+        this._garlandLoadingUrls.delete(safeP);
+      }
+    })();
+  }
+
+  _sampleGarlandMedia(selTpl, now) {
+    if (!selTpl || !this._garlandSamplerCtx) return null;
+    const safeV = this._safeUrl(selTpl.video_url);
+    const safeP = this._safeUrl(selTpl.preview_url);
+    const size = 48;
+
+    if (safeV && this._garlandVideoEl && this._garlandVideoEl.readyState >= 2) {
+      try {
+        this._garlandSamplerCtx.clearRect(0, 0, size, size);
+        this._garlandSamplerCtx.drawImage(this._garlandVideoEl, 0, 0, size, size);
+        return {
+          data: this._garlandSamplerCtx.getImageData(0, 0, size, size).data,
+          size,
+        };
+      } catch {
+        return null;
+      }
+    }
+
+    if (safeP) {
+      const entry = this._garlandFramesCache.get(safeP);
+      if (entry && entry.frames.length) {
+        let fIdx = 0;
+        if (entry.frames.length > 1 && entry.totalMs > 0) {
+          let tMs = ((now % entry.totalMs) + entry.totalMs) % entry.totalMs;
+          for (let i = 0; i < entry.durations.length; i++) {
+            tMs -= entry.durations[i];
+            if (tMs < 0) {
+              fIdx = i;
+              break;
+            }
+          }
+        }
+        return { data: entry.frames[fIdx], size: entry.size };
+      }
+    }
+    return null;
+  }
+
   _drawLedCanvas(now) {
     const canvas = this.shadowRoot?.querySelector("#led-preview-canvas");
     if (!canvas) return;
@@ -764,6 +943,12 @@ class TwinklyProPanel extends HTMLElement {
       return;
     }
 
+    const selTpl = this._previewEffectId
+      ? this._gallery.find((g) => g.id === this._previewEffectId)
+      : null;
+    this._ensureGarlandMediaSampler(selTpl);
+    const media = selTpl ? this._sampleGarlandMedia(selTpl, now) : null;
+
     if (this._autoRotate) {
       this._orbitAngle = ((now - this._rotateStartTime) * 0.00045) % (Math.PI * 2);
     }
@@ -782,27 +967,43 @@ class TwinklyProPanel extends HTMLElement {
     }
     const spanX = maxX - minX || 1;
     const spanY = maxY - minY || 1;
-    const spanZ = maxZ - minZ || 1;
+    const spanZ = maxZ - minZ;
+    const midX = (minX + maxX) / 2;
+    const midY = (minY + maxY) / 2;
+    const midZ = (minZ + maxZ) / 2;
     const cosA = Math.cos(this._orbitAngle);
     const sinA = Math.sin(this._orbitAngle);
     const pad = 22;
     const drawW = w - pad * 2;
-    const drawH = h - pad * 2;
+    const maxSpan = Math.max(spanX, spanY, 1e-6);
+    const scale = drawW / maxSpan;
 
     for (let i = 0; i < rawCoords.length; i++) {
       const c = rawCoords[i];
       const m = mapped[i];
-      const nx = (c.x - minX) / spanX;
-      const ny = (c.y - minY) / spanY;
-      const nz = (c.z - minZ) / spanZ;
-      const cx = nx - 0.5;
-      const cz = nz - 0.5;
-      const rx = cx * cosA - cz * sinA + 0.5;
-      const rz = cx * sinA + cz * cosA + 0.5;
-      const px = pad + rx * drawW;
-      const py = h - pad - ny * drawH;
-      const [r, g, b] = computeEffectColor(this._genPreset, i, m.u, m.v, m.w, m.inBounds, phase, params);
-      const radius = 2.2 + rz * 1.8;
+      const dx = c.x - midX;
+      const dz = c.z - midZ;
+      const rx = dx * cosA - dz * sinA;
+      const rz = dx * sinA + dz * cosA;
+      const px = w / 2 + rx * scale;
+      const py = h / 2 - (c.y - midY) * scale;
+      let r, g, b;
+      if (media) {
+        if (!m.inBounds) {
+          r = 10; g = 8; b = 22;
+        } else {
+          const gx = Math.max(0, Math.min(media.size - 1, Math.round(m.u * (media.size - 1))));
+          const gy = Math.max(0, Math.min(media.size - 1, Math.round((1.0 - m.v) * (media.size - 1))));
+          const idx = (gy * media.size + gx) * 4;
+          r = media.data[idx];
+          g = media.data[idx + 1];
+          b = media.data[idx + 2];
+        }
+      } else {
+        [r, g, b] = computeEffectColor(this._genPreset, i, m.u, m.v, m.w, m.inBounds, phase, params);
+      }
+      const depthNorm = spanZ > 1e-4 ? Math.max(0, Math.min(1, rz / spanZ + 0.5)) : 0.5;
+      const radius = 2.2 + depthNorm * 1.6;
 
       ctx.beginPath();
       ctx.arc(px, py, radius, 0, Math.PI * 2);
@@ -1219,6 +1420,17 @@ class TwinklyProPanel extends HTMLElement {
             <div style="margin-top:8px; text-align:center; font-size:11px; color:#9c92b8;">
               Режим маппинга: <b>${this._esc(FIT_MODE_SHORT[this._fitMode])}</b>
             </div>
+            ${
+              this._previewView === "garland"
+                ? `<div style="margin-top:4px; text-align:center; font-size:10.5px; color:${dev.layout?.synthesized ? "#fbbf24" : "#86efac"};">
+                    Форма: ${
+                      dev.layout?.synthesized
+                        ? `примерная (${dev.layout?.coordinates?.length || 0} LED — включите гирлянду для считывания реального маппинга)`
+                        : `${this._esc(String(dev.layout?.source || "2d").toUpperCase())} реальный маппинг (${dev.layout?.coordinates?.length || 0} LED)`
+                    }
+                  </div>`
+                : ""
+            }
             <div style="margin-top:8px; display:flex; justify-content:center;">
               ${this._renderFitSelector(true)}
             </div>
@@ -2229,7 +2441,10 @@ class TwinklyProPanel extends HTMLElement {
     root.querySelectorAll("[data-music-rt]").forEach((btn) =>
       btn.addEventListener("click", () => {
         const key = btn.getAttribute("data-music-rt");
+        this._previewEffectId = null;
+        this._previewRenderStyle = "";
         this._genPreset = key;
+        this._genName = key;
         this._applyStudioEffect("rt", { preset: key, name: key, fps: 28, duration: 5 });
       })
     );
@@ -2388,19 +2603,38 @@ class TwinklyProPanel extends HTMLElement {
     );
 
     // Generator
-    root.querySelector("#gen-preset")?.addEventListener("change", (e) => { this._genPreset = e.target.value; });
-    root.querySelector("#gen-name")?.addEventListener("input", (e) => { this._genName = e.target.value; });
+    const detachPreviewEffect = (rerenderIfMedia = false) => {
+      if (!this._previewEffectId) return;
+      const hadMedia = Boolean(root.querySelector(".preview-media-box"));
+      this._previewEffectId = null;
+      this._previewRenderStyle = "";
+      const titleEl = root.querySelector("#preview-title");
+      if (titleEl) titleEl.textContent = `Предпросмотр: ${this._genName || this._genPreset}`;
+      if (rerenderIfMedia && hadMedia) this._renderContent();
+    };
+    root.querySelector("#gen-preset")?.addEventListener("change", (e) => {
+      this._genPreset = e.target.value;
+      this._genName = this._presets?.[this._genPreset] || this._genPreset;
+      detachPreviewEffect(true);
+    });
+    root.querySelector("#gen-name")?.addEventListener("input", (e) => {
+      this._genName = e.target.value;
+      const titleEl = root.querySelector("#preview-title");
+      if (titleEl && !this._previewEffectId) titleEl.textContent = `Предпросмотр: ${this._genName || this._genPreset}`;
+    });
     root.querySelector("#gen-speed")?.addEventListener("input", (e) => {
       this._genSpeed = parseFloat(e.target.value);
       const l = root.querySelector("#lbl-speed"); if (l) l.textContent = String(this._genSpeed);
+      detachPreviewEffect(true);
     });
     root.querySelector("#gen-scale")?.addEventListener("input", (e) => {
       this._genScale = parseFloat(e.target.value);
       const l = root.querySelector("#lbl-scale"); if (l) l.textContent = String(this._genScale);
+      detachPreviewEffect(true);
     });
-    root.querySelector("#gen-c1")?.addEventListener("input", (e) => { this._genPrimary = e.target.value; });
-    root.querySelector("#gen-c2")?.addEventListener("input", (e) => { this._genSecondary = e.target.value; });
-    root.querySelector("#gen-c3")?.addEventListener("input", (e) => { this._genTertiary = e.target.value; });
+    root.querySelector("#gen-c1")?.addEventListener("input", (e) => { this._genPrimary = e.target.value; detachPreviewEffect(true); });
+    root.querySelector("#gen-c2")?.addEventListener("input", (e) => { this._genSecondary = e.target.value; detachPreviewEffect(true); });
+    root.querySelector("#gen-c3")?.addEventListener("input", (e) => { this._genTertiary = e.target.value; detachPreviewEffect(true); });
     root.querySelector("#gen-fps")?.addEventListener("change", (e) => { this._genFps = parseInt(e.target.value, 10) || 24; });
     root.querySelector("#gen-dur")?.addEventListener("change", (e) => { this._genDuration = parseInt(e.target.value, 10) || 6; });
     root.querySelector("#btn-start-rt")?.addEventListener("click", () => this._applyStudioEffect("rt"));

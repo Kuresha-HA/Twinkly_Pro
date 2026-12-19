@@ -149,11 +149,20 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
             mode="none",
             group_uid=group_uid,
         )
-        layout = DeviceLayout(
-            source="3d",
-            synthesized=True,
-            coordinates=DeviceLayout.create_default_tree_coordinates(leds) if leds > 0 else [],
-        )
+        saved_layout = self._get_saved_layout(mac or self.coord_id)
+        if saved_layout is not None:
+            layout = saved_layout
+        elif leds > 0:
+            coords, default_src = DeviceLayout.create_default_coordinates(
+                leds, product_code=pcode, device_name=name
+            )
+            layout = DeviceLayout(
+                source=default_src,
+                synthesized=True,
+                coordinates=coords,
+            )
+        else:
+            layout = DeviceLayout(source="2d", synthesized=True, coordinates=[])
         return TwinklyDeviceSnapshot(
             host=self.host,
             gestalt=gestalt,
@@ -300,6 +309,12 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
         await self.streamer.stop()
         self._apply_new_host(new_host)
 
+    def _get_saved_layout(self, mac_key: str) -> DeviceLayout | None:
+        """Load persisted real DeviceLayout for this MAC from studio_data."""
+        from . import get_saved_device_layout
+
+        return get_saved_device_layout(self.hass, mac_key)
+
     async def _async_update_data(self) -> TwinklyDeviceSnapshot:
         """Fetch latest device state from the Twinkly controller (gracefully handles offline devices)."""
         if not self.host:
@@ -314,6 +329,15 @@ class TwinklyProCoordinator(DataUpdateCoordinator[TwinklyDeviceSnapshot]):
             snapshot = await self.client.fetch_full_snapshot(
                 force_catalog_refresh=force_cat
             )
+            mac_key = snapshot.gestalt.mac or self.coord_id
+            if snapshot.layout.coordinates and not snapshot.layout.synthesized:
+                from . import async_save_device_layout
+
+                await async_save_device_layout(self.hass, mac_key, snapshot.layout)
+            elif snapshot.layout.synthesized:
+                saved = self._get_saved_layout(mac_key)
+                if saved is not None:
+                    snapshot.layout = saved
             snapshot.is_rt_streaming = self.streamer.is_streaming
             snapshot.active_rt_preset = self.streamer.active_preset
             self.last_error = None

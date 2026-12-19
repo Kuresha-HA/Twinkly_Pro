@@ -131,6 +131,7 @@ def _default_domain_data() -> dict[str, Any]:
             "cloud_packs": [],
             "cloud_scenes": [],
             "cloud_tags": [],
+            "device_layouts": {},
             "last_cloud_sync": "",
             "cloud_diagnostics": {},
         },
@@ -185,6 +186,61 @@ async def _async_save_cloud_auth(hass: HomeAssistant) -> None:
     store = domain_data.get("cloud_auth_store")
     if store is not None:
         await store.async_save(domain_data["cloud_auth"])
+
+
+def get_saved_device_layout(hass: HomeAssistant, mac: str) -> Any | None:
+    """Return a previously persisted real DeviceLayout for `mac`, or None."""
+    from .twinkly_client import DeviceLayout
+
+    clean_mac = str(mac or "").lower().strip()
+    if not clean_mac:
+        return None
+    layouts = (
+        hass.data.get(DOMAIN, {})
+        .get("studio_data", {})
+        .get("device_layouts", {})
+    )
+    if not isinstance(layouts, dict):
+        return None
+    saved = layouts.get(clean_mac)
+    if not isinstance(saved, dict) or not saved.get("coordinates"):
+        return None
+    layout = DeviceLayout.from_dict(saved, fallback_led_count=0)
+    if not layout.coordinates:
+        return None
+    layout.synthesized = False
+    return layout
+
+
+async def async_save_device_layout(
+    hass: HomeAssistant, mac: str, layout: Any
+) -> None:
+    """Persist a real (non-synthesized) DeviceLayout keyed by device MAC."""
+    clean_mac = str(mac or "").lower().strip()
+    if (
+        not clean_mac
+        or layout is None
+        or not getattr(layout, "coordinates", None)
+        or getattr(layout, "synthesized", True)
+    ):
+        return
+    domain_data = _ensure_domain_data(hass)
+    studio = domain_data["studio_data"]
+    layouts = studio.setdefault("device_layouts", {})
+    if not isinstance(layouts, dict):
+        layouts = {}
+        studio["device_layouts"] = layouts
+
+    lh = compute_layout_hash(layout.coordinates)
+    existing = layouts.get(clean_mac)
+    if isinstance(existing, dict) and existing.get("hash") == lh:
+        return
+
+    entry = layout.to_storage_dict()
+    entry["synthesized"] = False
+    entry["hash"] = lh
+    layouts[clean_mac] = entry
+    await _async_save_studio_data(hass)
 
 
 def _build_merged_gallery(domain_data: dict[str, Any]) -> list[dict[str, Any]]:

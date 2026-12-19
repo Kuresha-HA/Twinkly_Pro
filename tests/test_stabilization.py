@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from custom_components.twinkly_pro.twinkly_client import (
+    DeviceLayout,
+    GestaltInfo,
     MAX_FRAMES,
     LedCoordinate,
     TwinklyClient,
@@ -286,3 +288,98 @@ def test_safe_media_path_blocks_traversal(tmp_path: Path) -> None:
     assert resolve_safe_media_path(root, "cloud_previews_v2\\abc123.gif") is None
     assert resolve_safe_media_path(root, "abc\x00.gif") is None
     assert resolve_safe_media_path(root, "missing.gif") is None
+
+
+def test_product_aware_default_layouts() -> None:
+    """Fallback shapes must match Twinkly product types instead of always drawing a tree."""
+    curtain_coords, curtain_src = DeviceLayout.create_default_coordinates(
+        400, product_code="TWC400STP", device_name="Curtain-400"
+    )
+    assert curtain_src == "2d"
+    assert len(curtain_coords) == 400
+    assert all(c.z == 0.0 for c in curtain_coords)
+
+    icicle_coords, icicle_src = DeviceLayout.create_default_coordinates(
+        190, product_code="TWI190STP", device_name="Icicle"
+    )
+    assert icicle_src == "2d"
+    assert len(icicle_coords) == 190
+    assert all(c.z == 0.0 for c in icicle_coords)
+
+    sq_coords, sq_src = DeviceLayout.create_default_coordinates(
+        64, product_code="TWSQ064", device_name="Squares"
+    )
+    assert sq_src == "2d"
+    assert len(sq_coords) == 64
+    assert all(c.z == 0.0 for c in sq_coords)
+
+    tree_coords, tree_src = DeviceLayout.create_default_coordinates(
+        400, product_code="TWS400STP", device_name="Tree"
+    )
+    assert tree_src == "3d"
+    assert len(tree_coords) == 400
+    assert any(abs(c.z) > 0.1 for c in tree_coords)
+
+
+def test_device_layout_storage_roundtrip() -> None:
+    """Compact to_storage_dict() round-trips through DeviceLayout.from_dict() cleanly."""
+    original = DeviceLayout(
+        source="2d",
+        synthesized=False,
+        uuid="layout-uuid-1",
+        aspect_xy=1,
+        aspect_xz=0,
+        coordinates=[
+            LedCoordinate(x=-0.5, y=1.0, z=0.0),
+            LedCoordinate(x=0.5, y=0.0, z=0.25),
+        ],
+    )
+    stored = original.to_storage_dict()
+    assert stored["coordinates"] == [[-0.5, 1.0, 0.0], [0.5, 0.0, 0.25]]
+    restored = DeviceLayout.from_dict(stored, fallback_led_count=0)
+    assert restored.source == "2d"
+    assert restored.synthesized is False
+    assert restored.uuid == "layout-uuid-1"
+    assert len(restored.coordinates) == 2
+    assert restored.coordinates[1].z == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_client_get_layout_retries_after_transient_error() -> None:
+    """A transient /led/layout/full failure must not permanently cache a synthesized layout."""
+    session = MagicMock()
+    session.closed = False
+    client = TwinklyClient("192.168.1.55", session=session)
+    client._cached_gestalt = GestaltInfo(
+        product_name="Twinkly Curtain",
+        product_code="TWC210STP",
+        device_name="Curtain",
+        mac="aa:bb:cc:00:11:22",
+        number_of_led=210,
+    )
+    real_payload = {
+        "source": "2d",
+        "synthesized": False,
+        "uuid": "real-curtain",
+        "coordinates": [{"x": -0.2, "y": 0.9, "z": 0.0}, {"x": 0.2, "y": 0.1, "z": 0.0}],
+    }
+    client._request = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[TwinklyError("timeout"), real_payload]
+    )
+
+    first = await client.get_layout()
+    assert first.synthesized is True
+    assert first.source == "2d"
+    assert len(first.coordinates) == 210
+    assert all(c.z == 0.0 for c in first.coordinates)
+    assert client._cached_layout is None
+
+    second = await client.get_layout()
+    assert second.synthesized is False
+    assert second.uuid == "real-curtain"
+    assert len(second.coordinates) == 2
+    assert client._cached_layout is second
+
+    third = await client.get_layout()
+    assert third is second
+    assert client._request.await_count == 2

@@ -366,27 +366,142 @@ class DeviceLayout:
     aspect_xz: int = 0
     coordinates: list[LedCoordinate] = field(default_factory=list)
 
+    def to_storage_dict(self) -> dict[str, Any]:
+        """Serialize layout compactly for persistent HA storage."""
+        return {
+            "source": self.source,
+            "synthesized": bool(self.synthesized),
+            "uuid": self.uuid,
+            "aspectXY": self.aspect_xy,
+            "aspectXZ": self.aspect_xz,
+            "coordinates": [
+                [round(c.x, 4), round(c.y, 4), round(c.z, 4)]
+                for c in self.coordinates
+            ],
+        }
+
     @classmethod
     def from_dict(
-        cls, data: dict[str, Any], fallback_led_count: int = 100
+        cls,
+        data: dict[str, Any],
+        fallback_led_count: int = 100,
+        product_code: str = "",
+        device_name: str = "",
     ) -> DeviceLayout:
-        """Parse DeviceLayout from API response or generate default linear layout."""
+        """Parse DeviceLayout from API/storage dict or generate product-aware default layout."""
         raw_coords = data.get("coordinates", [])
-        coords = [
-            LedCoordinate.from_dict(c)
-            for c in (raw_coords or [])
-            if isinstance(c, dict)
-        ]
+        coords: list[LedCoordinate] = []
+        for c in raw_coords or []:
+            if isinstance(c, dict):
+                coords.append(LedCoordinate.from_dict(c))
+            elif isinstance(c, (list, tuple)) and len(c) >= 2:
+                coords.append(
+                    LedCoordinate(
+                        x=_safe_float(c[0], 0.0),
+                        y=_safe_float(c[1], 0.0),
+                        z=_safe_float(c[2], 0.0) if len(c) >= 3 else 0.0,
+                    )
+                )
+        synthesized = bool(data.get("synthesized", False))
+        default_src = "2d"
         if not coords and fallback_led_count > 0:
-            coords = cls.create_default_tree_coordinates(fallback_led_count)
+            coords, default_src = cls.create_default_coordinates(
+                fallback_led_count,
+                product_code=product_code,
+                device_name=device_name,
+            )
+            synthesized = True
         return cls(
-            source=str(data.get("source") or "2d"),
-            synthesized=bool(data.get("synthesized", False)),
+            source=str(data.get("source") or default_src),
+            synthesized=synthesized,
             uuid=str(data.get("uuid") or ""),
             aspect_xy=_safe_int(data.get("aspectXY"), 0),
             aspect_xz=_safe_int(data.get("aspectXZ"), 0),
             coordinates=coords,
         )
+
+    @staticmethod
+    def create_default_coordinates(
+        num_leds: int,
+        product_code: str = "",
+        device_name: str = "",
+    ) -> tuple[list[LedCoordinate], str]:
+        """Generate a product-aware fallback layout (Curtain/Matrix/Icicle/Line/Tree)."""
+        import math
+
+        if num_leds <= 0:
+            return [], "2d"
+
+        pcode = (product_code or "").upper().strip()
+        name_l = (device_name or "").lower()
+
+        # Curtain (TWC210 -> 10x21, TWC400 -> 20x20, else near-square 2D drops)
+        if pcode.startswith("TWC") or "curtain" in name_l:
+            if num_leds == 210:
+                cols, rows = 10, 21
+            elif num_leds == 400:
+                cols, rows = 20, 20
+            else:
+                cols = max(2, int(round(math.sqrt(num_leds))))
+                rows = math.ceil(num_leds / cols)
+            coords: list[LedCoordinate] = []
+            for idx in range(num_leds):
+                col = idx // rows
+                row = idx % rows
+                x = -0.8 + (1.6 * col / max(1, cols - 1))
+                y = 1.0 - (row / max(1, rows - 1))
+                coords.append(LedCoordinate(x=x, y=y, z=0.0))
+            return coords, "2d"
+
+        # Matrix / Squares (serpentine 2D grid)
+        if pcode.startswith("TWSQ") or "square" in name_l or "matrix" in name_l:
+            cols = max(2, int(round(math.sqrt(num_leds))))
+            rows = math.ceil(num_leds / cols)
+            coords = []
+            for idx in range(num_leds):
+                row = idx // cols
+                col = idx % cols
+                if row % 2 == 1:
+                    col = cols - 1 - col
+                x = -0.8 + (1.6 * col / max(1, cols - 1))
+                y = row / max(1, rows - 1)
+                coords.append(LedCoordinate(x=x, y=y, z=0.0))
+            return coords, "2d"
+
+        # Icicle (repeating drop pattern top-aligned at y=1.0)
+        if pcode.startswith("TWI") or "icicle" in name_l:
+            pattern = (2, 4, 6, 2, 5)
+            drops: list[int] = []
+            remaining = num_leds
+            p_idx = 0
+            while remaining > 0:
+                d_len = min(remaining, pattern[p_idx % len(pattern)])
+                drops.append(d_len)
+                remaining -= d_len
+                p_idx += 1
+            max_drop = max(drops) if drops else 1
+            coords = []
+            num_drops = len(drops)
+            for d_i, d_len in enumerate(drops):
+                x = -0.9 + (1.8 * d_i / max(1, num_drops - 1))
+                for step in range(d_len):
+                    y = 1.0 - (step / max(1, max_drop - 1))
+                    coords.append(LedCoordinate(x=x, y=y, z=0.0))
+            return coords, "2d"
+
+        # Line / Flex (horizontal strip)
+        if pcode.startswith(("TWL", "TWFL")) or "line" in name_l or "flex" in name_l:
+            coords = [
+                LedCoordinate(
+                    x=-0.9 + (1.8 * i / max(1, num_leds - 1)),
+                    y=0.5,
+                    z=0.0,
+                )
+                for i in range(num_leds)
+            ]
+            return coords, "2d"
+
+        return DeviceLayout.create_default_tree_coordinates(num_leds), "3d"
 
     @staticmethod
     def create_default_tree_coordinates(num_leds: int) -> list[LedCoordinate]:

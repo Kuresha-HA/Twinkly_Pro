@@ -521,23 +521,35 @@ class TwinklyClient:
 
     async def get_layout(self, force_refresh: bool = False) -> DeviceLayout:
         """Fetch full 2D/3D spatial layout of LEDs from /xled/v1/led/layout/full."""
-        if self._cached_layout is not None and not force_refresh:
+        if (
+            self._cached_layout is not None
+            and not force_refresh
+            and not self._cached_layout.synthesized
+        ):
             return self._cached_layout
         gestalt = await self.get_gestalt()
         try:
             data = await self._request("GET", "led/layout/full")
-            self._cached_layout = DeviceLayout.from_dict(
-                data, fallback_led_count=gestalt.number_of_led
+            layout = DeviceLayout.from_dict(
+                data,
+                fallback_led_count=gestalt.number_of_led,
+                product_code=gestalt.product_code,
+                device_name=gestalt.device_name,
             )
+            if not layout.synthesized:
+                self._cached_layout = layout
+            return layout
         except TwinklyError:
-            self._cached_layout = DeviceLayout(
-                source="3d",
-                synthesized=True,
-                coordinates=DeviceLayout.create_default_tree_coordinates(
-                    gestalt.number_of_led
-                ),
+            coords, default_src = DeviceLayout.create_default_coordinates(
+                gestalt.number_of_led,
+                product_code=gestalt.product_code,
+                device_name=gestalt.device_name,
             )
-        return self._cached_layout
+            return DeviceLayout(
+                source=default_src,
+                synthesized=True,
+                coordinates=coords,
+            )
 
     async def upload_layout(
         self,
