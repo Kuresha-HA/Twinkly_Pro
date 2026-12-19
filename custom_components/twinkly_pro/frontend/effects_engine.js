@@ -1,5 +1,5 @@
 /**
- * Twinkly Studio Pro v0.9.0 — Adaptive-Resolution HD Effect Shader Engine (56 Shaders)
+ * Twinkly Studio Pro v0.9.2 — Adaptive-Resolution HD Effect Shader Engine (56 Shaders)
  * Mirrors Python twinkly_client/movie_encoder.py with 3 mobile-app render styles:
  *   - "hd_shader": silky-smooth high-res ImageData (88x88 tiles / 160x160 preview)
  *   - "pixel_matrix": crisp glowing LED matrix squares (88x88 tiles / 160x160 preview)

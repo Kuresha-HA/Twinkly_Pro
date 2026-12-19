@@ -1,5 +1,5 @@
 /**
- * Twinkly Studio Pro v0.8.3 — Embedded Custom Web Panel for Home Assistant
+ * Twinkly Studio Pro v0.9.2 — Embedded Custom Web Panel for Home Assistant
  * Full mobile-app parity: Controls, Music Moods/Drivers, Hardware Timer, Live Real Cloud Gallery
  * (5-column clean grid), Cloud Binary Compiler (/v3/effects/build/inline), GIF/Video Import,
  * 3-Mode Mapping, Disk Cache & Scenes.
@@ -8,11 +8,9 @@
 import {
   FIT_MODE_LABELS,
   FIT_MODE_SHORT,
-  computeEffectColor,
-  mapNormalizedCoords,
-  renderSquarePreview,
   renderTileFrame,
-} from "./effects_engine.js?v=0.8.3";
+} from "./effects_engine.js?v=0.9.2";
+import { TwinklyPreviewRenderer } from "./preview_renderer.js?v=0.9.2";
 
 const _SEC_PER_MIN = 60;
 const _MIN_PER_DAY = 1440;
@@ -42,7 +40,7 @@ class TwinklyProPanel extends HTMLElement {
     this._statusMsg = "";
     this._statusType = "info";
 
-    this._version = "0.8.3";
+    this._version = "0.9.2";
     this._devices = [];
     this._presets = {};
     this._musicPresets = [];
@@ -117,16 +115,11 @@ class TwinklyProPanel extends HTMLElement {
     this._videoObserver = null;
     this._busy = new Set();
     this._searchTimer = null;
-    this._garlandSamplerCanvas = document.createElement("canvas");
-    this._garlandSamplerCanvas.width = 48;
-    this._garlandSamplerCanvas.height = 48;
-    this._garlandSamplerCtx = this._garlandSamplerCanvas.getContext("2d", {
-      willReadFrequently: true,
-    });
-    this._garlandVideoEl = null;
-    this._garlandVideoSrc = "";
-    this._garlandFramesCache = new Map();
-    this._garlandLoadingUrls = new Set();
+    this._previewRenderer = new TwinklyPreviewRenderer(
+      this.shadowRoot,
+      () => this._hass?.auth?.data?.access_token || ""
+    );
+    this._lastPreviewSourceLabel = "";
   }
 
   set hass(hass) {
@@ -165,13 +158,7 @@ class TwinklyProPanel extends HTMLElement {
     this.shadowRoot?.querySelectorAll("video[data-video-src]").forEach((v) => {
       try { v.pause(); v.removeAttribute("src"); v.load(); } catch {}
     });
-    if (this._garlandVideoEl) {
-      try { this._garlandVideoEl.pause(); this._garlandVideoEl.removeAttribute("src"); this._garlandVideoEl.load(); } catch {}
-      this._garlandVideoEl = null;
-      this._garlandVideoSrc = "";
-    }
-    this._garlandFramesCache.clear();
-    this._garlandLoadingUrls.clear();
+    this._previewRenderer?.destroy();
   }
 
   get _currentDevice() {
@@ -273,7 +260,7 @@ class TwinklyProPanel extends HTMLElement {
     this._updateStatus("Загрузка Twinkly Studio...", "info");
     try {
       const res = await this._hass.callWS({ type: "twinkly_pro/get_state" });
-      this._version = res.version || "0.9.1";
+      this._version = res.version || "0.9.2";
       this._devices = res.devices || [];
       this._presets = res.presets || {};
       this._musicPresets = res.music_presets || [];
@@ -742,273 +729,51 @@ class TwinklyProPanel extends HTMLElement {
     }
   }
 
-  _ensureGarlandMediaSampler(selTpl) {
-    const safeV = selTpl ? this._safeUrl(selTpl.video_url) : "";
-    const safeP = selTpl ? this._safeUrl(selTpl.preview_url) : "";
-
-    if (safeV) {
-      if (!this._garlandVideoEl) {
-        const v = document.createElement("video");
-        v.muted = true;
-        v.loop = true;
-        v.playsInline = true;
-        v.crossOrigin = "anonymous";
-        this._garlandVideoEl = v;
-      }
-      if (this._garlandVideoSrc !== safeV) {
-        this._garlandVideoSrc = safeV;
-        this._garlandVideoEl.src = safeV;
-        const p = this._garlandVideoEl.play();
-        if (p && typeof p.catch === "function") p.catch(() => {});
-      }
-      return;
-    }
-
-    if (this._garlandVideoEl && this._garlandVideoSrc) {
-      try {
-        this._garlandVideoEl.pause();
-        this._garlandVideoEl.removeAttribute("src");
-        this._garlandVideoEl.load();
-      } catch {}
-      this._garlandVideoSrc = "";
-    }
-
-    if (!safeP || this._garlandFramesCache.has(safeP) || this._garlandLoadingUrls.has(safeP)) {
-      return;
-    }
-
-    this._garlandLoadingUrls.add(safeP);
-    const size = 48;
-    const storeCache = (entry) => {
-      if (this._garlandFramesCache.size >= 12) {
-        const oldestKey = this._garlandFramesCache.keys().next().value;
-        if (oldestKey !== undefined) this._garlandFramesCache.delete(oldestKey);
-      }
-      this._garlandFramesCache.set(safeP, entry);
-    };
-    const loadStaticFallback = () =>
-      new Promise((resolve) => {
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        img.onload = () => {
-          try {
-            this._garlandSamplerCtx.clearRect(0, 0, size, size);
-            this._garlandSamplerCtx.drawImage(img, 0, 0, size, size);
-            const copy = new Uint8ClampedArray(
-              this._garlandSamplerCtx.getImageData(0, 0, size, size).data
-            );
-            storeCache({ frames: [copy], durations: [1000], totalMs: 1000, size });
-          } catch {}
-          resolve();
-        };
-        img.onerror = () => resolve();
-        img.src = safeP;
-      });
-
-    (async () => {
-      try {
-        const resp = await fetch(safeP, { credentials: "same-origin" });
-        if (!resp.ok) {
-          await loadStaticFallback();
-          return;
-        }
-        const ctype = (resp.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
-        const isAnim = ctype === "image/gif" || ctype === "image/webp" || /\.(gif|webp)(\?|$)/i.test(safeP);
-        if (typeof ImageDecoder === "function" && isAnim) {
-          const buf = await resp.arrayBuffer();
-          const mimeType = ctype.startsWith("image/") ? ctype : (/\.webp(\?|$)/i.test(safeP) ? "image/webp" : "image/gif");
-          const decoder = new ImageDecoder({ data: buf, type: mimeType });
-          try {
-            await decoder.tracks.ready;
-            const track = decoder.tracks.selectedTrack;
-            const maxFrames = Math.min(90, Math.max(1, Number(track?.frameCount) || 90));
-            const frames = [];
-            const durations = [];
-            let totalMs = 0;
-            for (let fi = 0; fi < maxFrames; fi++) {
-              let result;
-              try {
-                result = await decoder.decode({ frameIndex: fi });
-              } catch {
-                break;
-              }
-              const vf = result.image;
-              try {
-                this._garlandSamplerCtx.clearRect(0, 0, size, size);
-                this._garlandSamplerCtx.drawImage(vf, 0, 0, size, size);
-                frames.push(
-                  new Uint8ClampedArray(
-                    this._garlandSamplerCtx.getImageData(0, 0, size, size).data
-                  )
-                );
-                const durMs = Math.max(30, Math.min(1000, Math.round((Number(vf.duration) || 80000) / 1000)));
-                durations.push(durMs);
-                totalMs += durMs;
-              } finally {
-                if (typeof vf.close === "function") vf.close();
-              }
-            }
-            if (frames.length > 0) {
-              storeCache({ frames, durations, totalMs: Math.max(1, totalMs), size });
-              return;
-            }
-          } finally {
-            try { decoder.close(); } catch {}
-          }
-        }
-        await loadStaticFallback();
-      } catch {
-        await loadStaticFallback();
-      } finally {
-        this._garlandLoadingUrls.delete(safeP);
-      }
-    })();
-  }
-
-  _sampleGarlandMedia(selTpl, now) {
-    if (!selTpl || !this._garlandSamplerCtx) return null;
-    const safeV = this._safeUrl(selTpl.video_url);
-    const safeP = this._safeUrl(selTpl.preview_url);
-    const size = 48;
-
-    if (safeV && this._garlandVideoEl && this._garlandVideoEl.readyState >= 2) {
-      try {
-        this._garlandSamplerCtx.clearRect(0, 0, size, size);
-        this._garlandSamplerCtx.drawImage(this._garlandVideoEl, 0, 0, size, size);
-        return {
-          data: this._garlandSamplerCtx.getImageData(0, 0, size, size).data,
-          size,
-        };
-      } catch {
-        return null;
-      }
-    }
-
-    if (safeP) {
-      const entry = this._garlandFramesCache.get(safeP);
-      if (entry && entry.frames.length) {
-        let fIdx = 0;
-        if (entry.frames.length > 1 && entry.totalMs > 0) {
-          let tMs = ((now % entry.totalMs) + entry.totalMs) % entry.totalMs;
-          for (let i = 0; i < entry.durations.length; i++) {
-            tMs -= entry.durations[i];
-            if (tMs < 0) {
-              fIdx = i;
-              break;
-            }
-          }
-        }
-        return { data: entry.frames[fIdx], size: entry.size };
-      }
-    }
-    return null;
-  }
-
   _drawLedCanvas(now) {
     const canvas = this.shadowRoot?.querySelector("#led-preview-canvas");
-    if (!canvas) return;
-
-    const phase = (now - this._startTime) / 4000.0;
-    const params = {
-      speed: Number(this._genSpeed) || 1.0,
-      scale: Number(this._genScale) || 1.0,
-      primary_color: this._genPrimary,
-      secondary_color: this._genSecondary,
-      tertiary_color: this._genTertiary,
-    };
-
-    if (this._previewView === "square") {
-      renderSquarePreview(canvas, this._genPreset, params, phase, this._previewRenderStyle);
-      return;
-    }
-
-    if (canvas.width !== 300 || canvas.height !== 300) {
-      canvas.width = 300;
-      canvas.height = 300;
-      canvas.style.imageRendering = "auto";
-    }
-    const ctx = canvas.getContext("2d");
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.fillStyle = "#080612";
-    ctx.fillRect(0, 0, w, h);
+    if (!canvas || !this._previewRenderer) return;
 
     const dev = this._currentDevice;
-    const rawCoords = dev?.layout?.coordinates || [];
-    if (!rawCoords.length) {
-      ctx.fillStyle = "#7c7296";
-      ctx.font = "13px sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(dev?.is_music_dongle ? "Twinkly Music Dongle" : "Нет координат диодов", w / 2, h / 2);
-      return;
+    if (this._previewView === "garland" && this._autoRotate) {
+      this._orbitAngle = ((now - this._rotateStartTime) * 0.00045) % (Math.PI * 2);
     }
 
     const selTpl = this._previewEffectId
       ? this._gallery.find((g) => g.id === this._previewEffectId)
       : null;
-    this._ensureGarlandMediaSampler(selTpl);
-    const media = selTpl ? this._sampleGarlandMedia(selTpl, now) : null;
 
-    if (this._autoRotate) {
-      this._orbitAngle = ((now - this._rotateStartTime) * 0.00045) % (Math.PI * 2);
-    }
+    const state = this._previewRenderer.draw(canvas, {
+      now,
+      startTime: this._startTime,
+      previewView: this._previewView,
+      device: dev,
+      selTpl,
+      preset: this._genPreset,
+      renderStyle: this._previewRenderStyle,
+      fitMode: this._fitMode,
+      orbitAngle: this._orbitAngle,
+      params: {
+        speed: Number(this._genSpeed) || 1.0,
+        scale: Number(this._genScale) || 1.0,
+        primary_color: this._genPrimary,
+        secondary_color: this._genSecondary,
+        tertiary_color: this._genTertiary,
+      },
+    });
 
-    const mapped = mapNormalizedCoords(rawCoords, this._fitMode);
-    let minX = Infinity, maxX = -Infinity;
-    let minY = Infinity, maxY = -Infinity;
-    let minZ = Infinity, maxZ = -Infinity;
-    for (const c of rawCoords) {
-      if (c.x < minX) minX = c.x;
-      if (c.x > maxX) maxX = c.x;
-      if (c.y < minY) minY = c.y;
-      if (c.y > maxY) maxY = c.y;
-      if (c.z < minZ) minZ = c.z;
-      if (c.z > maxZ) maxZ = c.z;
-    }
-    const spanX = maxX - minX || 1;
-    const spanY = maxY - minY || 1;
-    const spanZ = maxZ - minZ;
-    const midX = (minX + maxX) / 2;
-    const midY = (minY + maxY) / 2;
-    const midZ = (minZ + maxZ) / 2;
-    const cosA = Math.cos(this._orbitAngle);
-    const sinA = Math.sin(this._orbitAngle);
-    const pad = 22;
-    const drawW = w - pad * 2;
-    const maxSpan = Math.max(spanX, spanY, 1e-6);
-    const scale = drawW / maxSpan;
-
-    for (let i = 0; i < rawCoords.length; i++) {
-      const c = rawCoords[i];
-      const m = mapped[i];
-      const dx = c.x - midX;
-      const dz = c.z - midZ;
-      const rx = dx * cosA - dz * sinA;
-      const rz = dx * sinA + dz * cosA;
-      const px = w / 2 + rx * scale;
-      const py = h / 2 - (c.y - midY) * scale;
-      let r, g, b;
-      if (media) {
-        if (!m.inBounds) {
-          r = 10; g = 8; b = 22;
-        } else {
-          const gx = Math.max(0, Math.min(media.size - 1, Math.round(m.u * (media.size - 1))));
-          const gy = Math.max(0, Math.min(media.size - 1, Math.round((1.0 - m.v) * (media.size - 1))));
-          const idx = (gy * media.size + gx) * 4;
-          r = media.data[idx];
-          g = media.data[idx + 1];
-          b = media.data[idx + 2];
-        }
-      } else {
-        [r, g, b] = computeEffectColor(this._genPreset, i, m.u, m.v, m.w, m.inBounds, phase, params);
+    if (this._previewView === "garland" && state) {
+      let label = "";
+      if (state.mode === "gif") label = `🎞 GIF • ${state.frameCount} кадр.`;
+      else if (state.mode === "video") label = "🎬 MP4 видео";
+      else if (state.mode === "image") label = "🖼 Статичный кадр";
+      else if (state.mode === "loading") label = "⏳ Загрузка кадров...";
+      else if (state.mode === "error") label = "⚠ Ошибка медиа (резервный шейдер)";
+      else label = "✦ Шейдер";
+      if (label !== this._lastPreviewSourceLabel) {
+        this._lastPreviewSourceLabel = label;
+        const pill = this.shadowRoot?.querySelector("#preview-source-pill");
+        if (pill) pill.textContent = label;
       }
-      const depthNorm = spanZ > 1e-4 ? Math.max(0, Math.min(1, rz / spanZ + 0.5)) : 0.5;
-      const radius = 2.2 + depthNorm * 1.6;
-
-      ctx.beginPath();
-      ctx.arc(px, py, radius, 0, Math.PI * 2);
-      ctx.fillStyle = `rgb(${r},${g},${b})`;
-      ctx.fill();
     }
   }
 
@@ -1317,6 +1082,7 @@ class TwinklyProPanel extends HTMLElement {
         </div>
         <div id="studio-body"></div>
         <div id="modal-root"></div>
+        <div id="preview-sampler-host" aria-hidden="true" style="position:fixed;left:-9999px;top:-9999px;width:64px;height:64px;opacity:0.01;pointer-events:none;overflow:hidden;"></div>
       </div>
     `;
     this.shadowRoot.querySelector("#btn-refresh")?.addEventListener("click", () => this._fetchState());
@@ -1428,7 +1194,8 @@ class TwinklyProPanel extends HTMLElement {
                         ? `примерная (${dev.layout?.coordinates?.length || 0} LED — включите гирлянду для считывания реального маппинга)`
                         : `${this._esc(String(dev.layout?.source || "2d").toUpperCase())} реальный маппинг (${dev.layout?.coordinates?.length || 0} LED)`
                     }
-                  </div>`
+                  </div>
+                  <div id="preview-source-pill" style="margin-top:3px; text-align:center; font-size:10.5px; color:#a99ec4;">${this._esc(this._lastPreviewSourceLabel)}</div>`
                 : ""
             }
             <div style="margin-top:8px; display:flex; justify-content:center;">

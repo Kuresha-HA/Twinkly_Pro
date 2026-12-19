@@ -24,7 +24,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify manifest.json, const.py, and pyproject.toml match git tag
+      - name: Verify manifest.json, const.py, pyproject.toml, and JS imports match git tag
         run: |
           python - <<'PY'
           import json
@@ -47,16 +47,27 @@ jobs:
           pmatch = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.MULTILINE)
           p_ver = pmatch.group(1) if pmatch else ""
 
-          print(f"Tag: {tag} -> expected={expected}, manifest={m_ver}, const={c_ver}, pyproject={p_ver}")
+          panel_text = Path("custom_components/twinkly_pro/frontend/panel.js").read_text(encoding="utf-8")
+          js_vers = re.findall(r'\?v=([0-9]+\.[0-9]+\.[0-9]+)', panel_text)
+
+          print(f"Tag: {tag} -> expected={expected}, manifest={m_ver}, const={c_ver}, pyproject={p_ver}, panel_imports={js_vers}")
           if m_ver != expected or c_ver != expected or p_ver != expected:
               print("ERROR: Version mismatch between tag, manifest.json, const.py, and pyproject.toml!", file=sys.stderr)
+              sys.exit(1)
+          if not js_vers or any(v != expected for v in js_vers):
+              print(f"ERROR: panel.js import versions {js_vers} do not match tag {expected}!", file=sys.stderr)
               sys.exit(1)
           PY
 
       - name: Syntax check frontend JavaScript
         run: |
-          node --check custom_components/twinkly_pro/frontend/panel.js
+          node --check custom_components/twinkly_pro/frontend/gif_decoder.js
+          node --check custom_components/twinkly_pro/frontend/preview_renderer.js
           node --check custom_components/twinkly_pro/frontend/effects_engine.js
+          node --check custom_components/twinkly_pro/frontend/panel.js
+
+      - name: Run frontend renderer tests
+        run: node tests/test_frontend_renderer.mjs
 
       - name: Install test dependencies
         run: |

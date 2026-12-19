@@ -32,8 +32,13 @@ jobs:
 
       - name: Syntax check frontend JavaScript
         run: |
-          node --check custom_components/twinkly_pro/frontend/panel.js
+          node --check custom_components/twinkly_pro/frontend/gif_decoder.js
+          node --check custom_components/twinkly_pro/frontend/preview_renderer.js
           node --check custom_components/twinkly_pro/frontend/effects_engine.js
+          node --check custom_components/twinkly_pro/frontend/panel.js
+
+      - name: Run frontend renderer tests
+        run: node tests/test_frontend_renderer.mjs
 
       - name: Run unit tests
         run: python -m pytest -v

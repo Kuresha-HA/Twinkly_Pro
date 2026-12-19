@@ -1,6 +1,6 @@
 # Twinkly Pro for Home Assistant
 
-**Twinkly Pro** — продвинутая кастомная интеграция для умных гирлянд **Twinkly** в Home Assistant со встроенной веб-панелью **Twinkly Studio** (`v0.9.1`).
+**Twinkly Pro** — продвинутая кастомная интеграция для умных гирлянд **Twinkly** в Home Assistant со встроенной веб-панелью **Twinkly Studio** (`v0.9.2`).
 
 Устанавливается целиком через HACS и работает на любых инсталляциях Home Assistant (OS, Supervised, Container, Core).
 
