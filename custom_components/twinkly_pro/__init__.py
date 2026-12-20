@@ -141,6 +141,7 @@ def _default_domain_data() -> dict[str, Any]:
         "cloud_auth": {
             "email": "",
             "token": "",
+            "refresh_token": "",
         },
         "cloud_sync_unsub": None,
     }
@@ -172,6 +173,7 @@ async def _async_ensure_stores_loaded(hass: HomeAssistant) -> dict[str, Any]:
     if isinstance(loaded_auth, dict):
         domain_data["cloud_auth"]["email"] = str(loaded_auth.get("email") or "")
         domain_data["cloud_auth"]["token"] = str(loaded_auth.get("token") or "")
+        domain_data["cloud_auth"]["refresh_token"] = str(loaded_auth.get("refresh_token") or "")
 
     domain_data["stores_loaded"] = True
     return domain_data
@@ -481,6 +483,7 @@ async def _async_cache_cloud_previews(
         "cached_static": 0,
         "upgraded_to_video": 0,
         "upgraded_from_static": 0,
+        "v4_preview_endpoint_hits": 0,
         "compiled_previews": 0,
         "compiled_failed": 0,
         "compiled_failed_sample": compiled_failed_sample,
@@ -664,6 +667,11 @@ async def _async_cache_cloud_previews(
 
     await asyncio.gather(*(_process_one(eff) for eff in cloud_effects[:600]))
 
+    # Probe dedicated Twinkly Cloud GET /v4/effects/source/preview/{uuid} for remaining missing/static effects
+    await _async_fetch_v4_endpoint_previews(
+        hass, cloud, cloud_effects, preview_dir, summary, gif_res_counts
+    )
+
     # Synthesize missing/static animated previews via Twinkly Cloud compile API (custom first, max 30)
     await _async_synthesize_missing_cloud_previews(
         hass, cloud, cloud_effects, preview_dir, summary, gif_res_counts
@@ -673,6 +681,93 @@ async def _async_cache_cloud_previews(
     top_res = sorted(gif_res_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:15]
     summary["gif_resolution_histogram"] = {k: v for k, v in top_res}
     return cached_count, summary
+
+
+async def _async_fetch_v4_endpoint_previews(
+    hass: HomeAssistant,
+    cloud: TwinklyCloudClient,
+    cloud_effects: list[dict[str, Any]],
+    preview_dir: Path,
+    summary: dict[str, Any],
+    gif_res_counts: dict[str, int],
+) -> None:
+    """Query GET /v4/effects/source/preview/{uuid} for cloud effects still lacking animated media."""
+    if not cloud.token:
+        return
+    candidates: list[dict[str, Any]] = []
+    for eff in cloud_effects:
+        if not isinstance(eff, dict) or not str(eff.get("cloud_uuid") or "").strip():
+            continue
+        v_url = str(eff.get("video_url") or "")
+        p_url = str(eff.get("preview_url") or "")
+        has_animated = bool(v_url) or _preview_url_ext(p_url) in (".gif", ".webp")
+        if not has_animated:
+            candidates.append(eff)
+    if not candidates:
+        return
+    candidates.sort(key=lambda e: (0 if e.get("is_user_custom") else 1))
+    batch = candidates[:40]
+    sem = asyncio.Semaphore(6)
+
+    def _write_replace(safe_id: str, ext: str, data: bytes) -> None:
+        out_path = preview_dir / f"{safe_id}{ext}"
+        out_path.write_bytes(data)
+        for old_ext in _EXT_RANK:
+            if old_ext != ext:
+                old_p = preview_dir / f"{safe_id}{old_ext}"
+                if old_p.exists():
+                    try:
+                        old_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    async def _probe_one(eff: dict[str, Any]) -> None:
+        source_uuid = str(eff.get("cloud_uuid") or "").strip()
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", source_uuid)[:64]
+        if not safe_id:
+            return
+        async with sem:
+            data, ext, _, urls = await cloud.fetch_effect_preview(source_uuid)
+            if data is None and urls:
+                ranked = sorted(
+                    ((_EXT_RANK.get(_preview_url_ext(u), 2), u) for u in urls),
+                    key=lambda pair: -pair[0],
+                )
+                for _, cand_u in ranked:
+                    data, ext, _ = await cloud.download_preview_with_reason(cand_u)
+                    if data is not None:
+                        break
+            if data is None or ext not in _EXT_RANK:
+                return
+            try:
+                await hass.async_add_executor_job(_write_replace, safe_id, ext, data)
+            except OSError:
+                return
+            local_url = f"{_MEDIA_API_PREFIX}/cloud_previews_v2/{safe_id}{ext}"
+            had_static = _preview_url_ext(str(eff.get("preview_url") or "")) in (".png", ".jpg", ".jpeg")
+            if had_static and summary.get("cached_static", 0) > 0:
+                summary["cached_static"] -= 1
+            if ext in (".mp4", ".webm"):
+                eff["video_url"] = local_url
+                eff["preview_url"] = ""
+                eff["is_static_preview"] = False
+                summary["cached_video"] += 1
+            else:
+                eff["preview_url"] = local_url
+                eff["video_url"] = ""
+                if ext in (".gif", ".webp"):
+                    eff["is_static_preview"] = False
+                    summary["cached_gif"] += 1
+                    if ext == ".gif":
+                        dim = _inspect_gif_dimensions(data)
+                        if dim:
+                            gif_res_counts[dim] = gif_res_counts.get(dim, 0) + 1
+                else:
+                    eff["is_static_preview"] = True
+                    summary["cached_static"] += 1
+            summary["v4_preview_endpoint_hits"] += 1
+
+    await asyncio.gather(*(_probe_one(eff) for eff in batch))
 
 
 async def _async_synthesize_missing_cloud_previews(
@@ -785,6 +880,27 @@ async def _async_synthesize_missing_cloud_previews(
     await asyncio.gather(*(_synth_one(eff) for eff in batch))
 
 
+async def _async_try_refresh_cloud_token(
+    hass: HomeAssistant,
+    domain_data: dict[str, Any],
+    cloud: TwinklyCloudClient,
+) -> bool:
+    """Attempt to refresh the Twinkly Cloud Bearer token using the persisted refresh token."""
+    auth_state = domain_data.get("cloud_auth", {})
+    rt = str(auth_state.get("refresh_token") or "")
+    if not rt:
+        return False
+    cloud.set_refresh_token(rt)
+    refreshed = await cloud.refresh_access_token()
+    if refreshed and cloud.token:
+        auth_state["token"] = cloud.token
+        if cloud.refresh_token:
+            auth_state["refresh_token"] = cloud.refresh_token
+        await _async_save_cloud_auth(hass)
+        return True
+    return False
+
+
 async def _async_get_or_compile_cloud_movie(
     hass: HomeAssistant,
     domain_data: dict[str, Any],
@@ -836,15 +952,29 @@ async def _async_get_or_compile_cloud_movie(
     cloud = TwinklyCloudClient(session=async_get_clientsession(hass))
     cloud.set_token(token)
     try:
-        raw_bytes, frames_count, out_fps, compiled_id = await cloud.compile_cloud_effect(
-            source_uuid=source_uuid,
-            coordinates=layout.coordinates,
-            led_profile=profile,
-            fps=req_fps,
-            fit_mode=clean_fit,
-            layout_source=layout.source or "2d",
-            cloud_type=cloud_type,
-        )
+        try:
+            raw_bytes, frames_count, out_fps, compiled_id = await cloud.compile_cloud_effect(
+                source_uuid=source_uuid,
+                coordinates=layout.coordinates,
+                led_profile=profile,
+                fps=req_fps,
+                fit_mode=clean_fit,
+                layout_source=layout.source or "2d",
+                cloud_type=cloud_type,
+            )
+        except TwinklyCloudAuthError:
+            if await _async_try_refresh_cloud_token(hass, domain_data, cloud):
+                raw_bytes, frames_count, out_fps, compiled_id = await cloud.compile_cloud_effect(
+                    source_uuid=source_uuid,
+                    coordinates=layout.coordinates,
+                    led_profile=profile,
+                    fps=req_fps,
+                    fit_mode=clean_fit,
+                    layout_source=layout.source or "2d",
+                    cloud_type=cloud_type,
+                )
+            else:
+                raise
     except TwinklyCloudAuthError as auth_err:
         domain_data["cloud_auth"]["token"] = ""
         await _async_save_cloud_auth(hass)
@@ -914,15 +1044,20 @@ async def _async_run_cloud_sync(
     cloud = TwinklyCloudClient(session=session)
 
     logged_in = False
+    fresh_login = False
     if email and password:
         logged_in = await cloud.login(email, password)
         if not logged_in:
             raise ValueError("Не удалось войти в аккаунт Twinkly Cloud (проверьте email и пароль)")
         auth_state["email"] = email.strip()
         auth_state["token"] = cloud.token or ""
+        if cloud.refresh_token:
+            auth_state["refresh_token"] = cloud.refresh_token
         await _async_save_cloud_auth(hass)
+        fresh_login = True
     elif auth_state.get("token"):
         cloud.set_token(auth_state["token"])
+        cloud.set_refresh_token(auth_state.get("refresh_token"))
         logged_in = True
     else:
         return {
@@ -935,6 +1070,9 @@ async def _async_run_cloud_sync(
         }
 
     result = await cloud.fetch_cloud_effects_catalog(verbose_log=True)
+    if result.get("token_expired") and not fresh_login:
+        if await _async_try_refresh_cloud_token(hass, domain_data, cloud):
+            result = await cloud.fetch_cloud_effects_catalog(verbose_log=True)
     if result.get("token_expired"):
         auth_state["token"] = ""
         await _async_save_cloud_auth(hass)
@@ -960,6 +1098,17 @@ async def _async_run_cloud_sync(
         "synced_at", datetime.now(timezone.utc).isoformat()
     )
     studio["cloud_diagnostics"] = result.get("diagnostics", {})
+
+    # Merge official cloud favorites (userAttributes.preferred) into local favorites list
+    favs_list: list[str] = list(studio.get("favorites") or [])
+    favs_set = set(favs_list)
+    for eff in studio["cloud_effects"]:
+        if isinstance(eff, dict) and eff.get("cloud_favorite") is True:
+            eff_id = str(eff.get("id") or "")
+            if eff_id and eff_id not in favs_set:
+                favs_set.add(eff_id)
+                favs_list.append(eff_id)
+    studio["favorites"] = favs_list
 
     # Cache all real animated previews locally on disk before persisting studio_data
     cached_previews, preview_cache_summary = await _async_cache_cloud_previews(
@@ -2598,10 +2747,30 @@ if _HAS_HA:
                 favs: list[str] = list(studio.get("favorites") or [])
                 if eid in favs:
                     favs.remove(eid)
+                    is_now_fav = False
                 else:
                     favs.append(eid)
+                    is_now_fav = True
                 studio["favorites"] = favs
                 await _async_save_studio_data(hass)
+                # Best-effort two-way favorite sync to Twinkly Cloud
+                if eid.startswith("cloud_") and domain_data.get("cloud_auth", {}).get("token"):
+                    try:
+                        matched_eff = next(
+                            (
+                                e
+                                for e in (studio.get("cloud_effects") or [])
+                                if isinstance(e, dict) and str(e.get("id") or "") == eid
+                            ),
+                            None,
+                        )
+                        c_uuid = str((matched_eff or {}).get("cloud_uuid") or "")
+                        if c_uuid:
+                            cloud = TwinklyCloudClient(session=async_get_clientsession(hass))
+                            cloud.set_token(domain_data["cloud_auth"]["token"])
+                            await cloud.set_effect_favorite(c_uuid, is_now_fav)
+                    except Exception:
+                        pass
                 connection.send_result(msg["id"], {"favorites": favs})
                 return
 

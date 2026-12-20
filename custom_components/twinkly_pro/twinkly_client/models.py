@@ -435,12 +435,14 @@ class DeviceLayout:
         pcode = (product_code or "").upper().strip()
         name_l = (device_name or "").lower()
 
-        # Curtain (TWC210 -> 10x21, TWC400 -> 20x20, else near-square 2D drops)
-        if pcode.startswith("TWC") or "curtain" in name_l:
-            if num_leds == 210:
-                cols, rows = 10, 21
-            elif num_leds == 400:
+        # Curtain / Vertical (TWW5 -> 10x50, TWW4 -> 20x20, TWW2/TWC210 -> 10x21, else near-square 2D drops)
+        if pcode.startswith(("TWC", "TWW", "CT09", "CT11", "CT13", "PCT0", "PGC4")) or "curtain" in name_l:
+            if pcode.startswith("TWW5") or num_leds == 500:
+                cols, rows = 10, 50
+            elif pcode.startswith("TWW4") or num_leds == 400:
                 cols, rows = 20, 20
+            elif pcode.startswith("TWW2") or num_leds == 210:
+                cols, rows = 10, 21
             else:
                 cols = max(2, int(round(math.sqrt(num_leds))))
                 rows = math.ceil(num_leds / cols)
@@ -453,10 +455,13 @@ class DeviceLayout:
                 coords.append(LedCoordinate(x=x, y=y, z=0.0))
             return coords, "2d"
 
-        # Matrix / Squares (serpentine 2D grid)
-        if pcode.startswith("TWSQ") or "square" in name_l or "matrix" in name_l:
-            cols = max(2, int(round(math.sqrt(num_leds))))
-            rows = math.ceil(num_leds / cols)
+        # Matrix / Squares / Net (serpentine 2D grid; TWN2 -> 20x13)
+        if pcode.startswith(("TWSQ", "NE08", "NE10", "NE80", "PNE0", "TWN2", "MATR")) or "square" in name_l or "matrix" in name_l:
+            if pcode.startswith("TWN2"):
+                cols, rows = 20, 13
+            else:
+                cols = max(2, int(round(math.sqrt(num_leds))))
+                rows = math.ceil(num_leds / cols)
             coords = []
             for idx in range(num_leds):
                 row = idx // cols
@@ -469,7 +474,7 @@ class DeviceLayout:
             return coords, "2d"
 
         # Icicle (repeating drop pattern top-aligned at y=1.0)
-        if pcode.startswith("TWI") or "icicle" in name_l:
+        if pcode.startswith(("TWI", "TI10", "TI12", "TI20", "TI21", "IC05", "PGI0", "PGI1", "PIC0")) or "icicle" in name_l:
             pattern = (2, 4, 6, 2, 5)
             drops: list[int] = []
             remaining = num_leds
@@ -489,8 +494,8 @@ class DeviceLayout:
                     coords.append(LedCoordinate(x=x, y=y, z=0.0))
             return coords, "2d"
 
-        # Line / Flex (horizontal strip)
-        if pcode.startswith(("TWL", "TWFL")) or "line" in name_l or "flex" in name_l:
+        # Line / Flex / Dots (horizontal strip)
+        if pcode.startswith(("TWL", "TWFL", "TWD", "DAL0", "PRM1", "TWHD", "LL22", "TC06", "MP05", "MP22", "CUS2", "CUS4", "CUS5")) or "line" in name_l or "flex" in name_l:
             coords = [
                 LedCoordinate(
                     x=-0.9 + (1.8 * i / max(1, num_leds - 1)),
@@ -525,41 +530,68 @@ KNOWN_MUSIC_MOODS: dict[int, tuple[str, str]] = {
     0: ("Dance", "🕺"),
     1: ("Classic", "🎻"),
     2: ("Ambient", "🌺"),
-    3: ("Party", "🎉"),
-    4: ("Electronic", "⚡"),
-    5: ("Jazz", "🎷"),
-    6: ("Rock", "🎸"),
+    3: ("Fluo", "🔋"),
+    4: ("Chillout", "🍸"),
+    5: ("Pop", "🎸"),
 }
 
-# Known Twinkly Music driver labels (ordered fallback names for Gen II UUID lists when firmware omits names)
+KNOWN_MUSIC_MOOD_COLORS: dict[int, str] = {
+    0: "#7E00B9",
+    1: "#1E3BE1",
+    2: "#2291F1",
+    3: "#5BC0A3",
+    4: "#F5C54D",
+    5: "#CC3145",
+}
+
+# Official Twinkly Music driver labels (26 UUIDs across 2D, Linear, and Strings)
 KNOWN_MUSIC_DRIVER_NAMES: dict[str, str] = {
-    "00000000-0000-0000-0000-000000000001": "BPM Hue",
-    "00000000-0000-0000-0000-000000000002": "VU Freq",
-    "00000000-0000-0000-0000-000000000003": "VU Meter",
-    "00000000-0000-0000-0000-000000000004": "Psychedelica",
-    "00000000-0000-0000-0000-000000000005": "Red Vertigo",
-    "00000000-0000-0000-0000-000000000006": "Dancing Bands",
-    "00000000-0000-0000-0000-000000000007": "Diamond",
-    "00000000-0000-0000-0000-000000000008": "Clockwork",
-    "00000000-0000-0000-0000-000000000009": "Sipario",
-    "00000000-0000-0000-0000-00000000000a": "Elevation",
-    "00000000-0000-0000-0000-00000000000b": "Fireworks",
-    "00000000-0000-0000-0000-00000000000c": "Rainbow",
+    "00000000-0000-0000-0000-000000000001": "VU meter",
+    "00000000-0000-0000-0000-000000000002": "Beat Hue",
+    "00000000-0000-0000-0000-000000000003": "Psychedelica",
+    "00000000-0000-0000-0000-000000000004": "Red Vertigo",
+    "00000000-0000-0000-0000-000000000005": "Dancing Bands",
+    "00000000-0000-0000-0000-000000000006": "Diamond Swirl",
+    "00000000-0000-0000-0000-000000000007": "Joyful Stripes",
+    "00000000-0000-0000-0000-000000000008": "Angel Fade",
+    "00000000-0000-0000-0000-000000000009": "Clockwork",
+    "00000000-0000-0000-0000-00000000000a": "Sipario",
+    "00000000-0000-0000-0000-00000000000b": "Sunset",
+    "00000000-0000-0000-0000-00000000000c": "Elevator",
+    "00000000-0000-0000-0000-000002000004": "Red Vertigo",
+    "00000000-0000-0000-0000-000002000005": "Dancing Bands",
+    "00000000-0000-0000-0000-000002000006": "Diamond Swirl",
+    "00000000-0000-0000-0000-000002000008": "Angel Fade",
+    "00000000-0000-0000-0000-000002000009": "Clockwork",
+    "00000000-0000-0000-0000-00000200000b": "Sunset",
+    "00000000-0000-0000-0000-000001000001": "VU Meter",
+    "00000000-0000-0000-0000-000001000002": "Beat Hue",
+    "00000000-0000-0000-0000-000001000003": "Psychedelica",
+    "00000000-0000-0000-0000-000001000005": "Sparkle",
+    "00000000-0000-0000-0000-000001000006": "Sparkle Hue",
+    "00000000-0000-0000-0000-000001000007": "Psycho Sparkle",
+    "00000000-0000-0000-0000-000001000008": "Psycho Hue",
+    "00000000-0000-0000-0000-000001000009": "Red Line",
 }
 
 _DEFAULT_MUSIC_DRIVER_LABELS: tuple[str, ...] = (
-    "BPM Hue",
-    "VU Freq",
-    "VU Meter",
+    "VU meter",
+    "Beat Hue",
     "Psychedelica",
     "Red Vertigo",
     "Dancing Bands",
-    "Diamond",
+    "Diamond Swirl",
+    "Joyful Stripes",
+    "Angel Fade",
     "Clockwork",
     "Sipario",
-    "Elevation",
-    "Fireworks",
-    "Rainbow",
+    "Sunset",
+    "Elevator",
+    "Sparkle",
+    "Sparkle Hue",
+    "Psycho Sparkle",
+    "Psycho Hue",
+    "Red Line",
 )
 
 

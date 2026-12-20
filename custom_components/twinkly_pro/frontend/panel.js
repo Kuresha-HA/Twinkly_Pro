@@ -1,5 +1,5 @@
 /**
- * Twinkly Studio Pro v0.10.1 — Embedded Custom Web Panel for Home Assistant
+ * Twinkly Studio Pro v0.11.0 — Embedded Custom Web Panel for Home Assistant
  * Full mobile-app parity: Controls, Music Moods/Drivers, Hardware Timer, Live Real Cloud Gallery
  * (5-column clean grid), Cloud Binary Compiler (/v3/effects/build/inline), GIF/Video Import,
  * 3-Mode Mapping, Disk Cache & Scenes.
@@ -9,8 +9,8 @@ import {
   FIT_MODE_LABELS,
   FIT_MODE_SHORT,
   renderTileFrame,
-} from "./effects_engine.js?v=0.10.1";
-import { TwinklyPreviewRenderer } from "./preview_renderer.js?v=0.10.1";
+} from "./effects_engine.js?v=0.11.0";
+import { TwinklyPreviewRenderer } from "./preview_renderer.js?v=0.11.0";
 
 const _SEC_PER_MIN = 60;
 const _MIN_PER_DAY = 1440;
@@ -40,7 +40,7 @@ class TwinklyProPanel extends HTMLElement {
     this._statusMsg = "";
     this._statusType = "info";
 
-    this._version = "0.10.1";
+    this._version = "0.11.0";
     this._devices = [];
     this._presets = {};
     this._musicPresets = [];
@@ -313,7 +313,7 @@ class TwinklyProPanel extends HTMLElement {
     this._updateStatus("Загрузка Twinkly Studio...", "info");
     try {
       const res = await this._hass.callWS({ type: "twinkly_pro/get_state" });
-      this._version = res.version || "0.10.1";
+      this._version = res.version || "0.11.0";
       this._devices = res.devices || [];
       this._presets = res.presets || {};
       this._musicPresets = res.music_presets || [];
@@ -1485,13 +1485,16 @@ class TwinklyProPanel extends HTMLElement {
                   </div>`
                 : `<div class="mood-grid">
                     ${[
-                      { id: 0, icon: "🕺", name: "Dance" },
-                      { id: 1, icon: "🎻", name: "Classic" },
-                      { id: 2, icon: "🌺", name: "Ambient" },
+                      { id: 0, icon: "🕺", name: "Dance", color: "#7E00B9" },
+                      { id: 1, icon: "🎻", name: "Classic", color: "#1E3BE1" },
+                      { id: 2, icon: "🌺", name: "Ambient", color: "#2291F1" },
+                      { id: 3, icon: "🔋", name: "Fluo", color: "#5BC0A3" },
+                      { id: 4, icon: "🍸", name: "Chillout", color: "#F5C54D" },
+                      { id: 5, icon: "🎸", name: "Pop", color: "#CC3145" },
                     ]
                       .map(
                         (ds) => `
-                      <div class="mood-card ${dev.music?.current_driverset_id === ds.id ? "active" : ""}" data-music-set="${ds.id}">
+                      <div class="mood-card ${dev.music?.current_driverset_id === ds.id ? "active" : ""}" data-music-set="${ds.id}" style="border-bottom:3px solid ${ds.color};">
                         <span class="mood-emoji">${ds.icon}</span>
                         <span class="mood-name">${ds.name}</span>
                       </div>`
@@ -1700,7 +1703,10 @@ class TwinklyProPanel extends HTMLElement {
                   <div>
                     <div class="pack-name">${this._esc(p.name)}</div>
                     <p class="pack-desc">${this._esc(p.description)}</p>
-                    <span class="badge">${(p.effect_ids || []).length} эффектов</span>
+                    <div class="btn-row">
+                      <span class="badge">${(p.effect_ids || []).length} эффектов</span>
+                      ${p.official_bundle ? `<span class="badge badge-cloud">✦ Официальный набор</span>` : ""}
+                    </div>
                   </div>
                 </div>`;
             })
@@ -1994,11 +2000,15 @@ class TwinklyProPanel extends HTMLElement {
           ok_endpoints: okMap,
           found_effects: diag.found_effects || 0,
           found_packs: diag.found_packs || 0,
+          found_official_bundles: diag.found_official_bundles || 0,
+          found_scenes: diag.found_scenes || 0,
           found_tags: diag.found_tags || 0,
           with_gif_preview: diag.with_gif_preview || 0,
           with_video_preview: diag.with_video_preview || 0,
           with_any_preview: diag.with_any_preview || 0,
           aww_fallback_count: diag.aww_fallback_count || 0,
+          v4_detail_probed: diag.v4_detail_probed || 0,
+          v4_detail_enriched: diag.v4_detail_enriched || 0,
           user_custom_count: diag.user_custom_count || 0,
           categories_found: diag.categories_found || [],
           types_found: diag.types_found || [],

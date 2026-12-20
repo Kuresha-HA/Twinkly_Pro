@@ -1003,8 +1003,8 @@ async def test_music_drivers_unique_ids_sets_and_controls() -> None:
         client = TwinklyClient("127.0.0.1", port=port)
         state = await client.get_music_state(require_online=True)
         assert len(state.drivers) == 3
-        assert state.drivers[0].name == "BPM Hue"
-        assert state.drivers[1].name == "VU Freq"
+        assert state.drivers[0].name == "VU meter"
+        assert state.drivers[1].name == "Beat Hue"
         assert state.current_driver_id == 1
         assert state.current_driverset_id == 1
         assert len(state.driversets) == 2
@@ -1293,12 +1293,18 @@ async def test_cloud_effects_catalog_sync_and_packs() -> None:
             }
         )
 
+    async def handle_empty_list(request: web.Request) -> web.Response:
+        return web.json_response({"items": []})
+
     app = web.Application()
     app.router.add_get("/v2/users/me", handle_users_me)
     app.router.add_get("/v2/devices", handle_devices)
     app.router.add_get("/v2/objects", handle_objects)
     app.router.add_get("/v3/installations", handle_installations)
     app.router.add_get("/v4/effects/source", handle_v4_source)
+    app.router.add_get("/v4/effects/source/store", handle_empty_list)
+    app.router.add_get("/v4/effects/source/shared/top", handle_empty_list)
+    app.router.add_get("/v4/effects/bundles", handle_empty_list)
     app.router.add_get("/v2/effects/source", handle_v2_source)
 
     runner = web.AppRunner(app)
@@ -1929,6 +1935,218 @@ def test_encode_rgb_frames_to_gif_and_virtual_coords() -> None:
     assert b"NETSCAPE2.0" in gif
     assert gif[-1] == 0x3B
     assert len(gif) > 800
+
+
+def test_official_music_moods_drivers_and_extended_layouts() -> None:
+    """Verify official 6 moods, 26 driver UUIDs, and extended SKU layout fallbacks."""
+    from custom_components.twinkly_pro.twinkly_client import (
+        DeviceLayout,
+        KNOWN_MUSIC_DRIVER_NAMES,
+        KNOWN_MUSIC_MOODS,
+        KNOWN_MUSIC_MOOD_COLORS,
+    )
+
+    assert len(KNOWN_MUSIC_MOODS) == 6
+    assert KNOWN_MUSIC_MOODS[3] == ("Fluo", "🔋")
+    assert KNOWN_MUSIC_MOODS[4] == ("Chillout", "🍸")
+    assert KNOWN_MUSIC_MOODS[5] == ("Pop", "🎸")
+    assert set(KNOWN_MUSIC_MOOD_COLORS.keys()) == set(KNOWN_MUSIC_MOODS.keys())
+    assert len(KNOWN_MUSIC_DRIVER_NAMES) == 26
+    assert KNOWN_MUSIC_DRIVER_NAMES["00000000-0000-0000-0000-000000000001"] == "VU meter"
+    assert KNOWN_MUSIC_DRIVER_NAMES["00000000-0000-0000-0000-000001000009"] == "Red Line"
+
+    for sku, count, expected_src in (
+        ("TWW400", 400, "2d"),
+        ("TWN260", 260, "2d"),
+        ("TI200", 200, "2d"),
+        ("DAL050", 50, "2d"),
+        ("NE100", 100, "2d"),
+    ):
+        coords, src = DeviceLayout.create_default_coordinates(count, product_code=sku)
+        assert len(coords) == count
+        assert src == expected_src
+
+
+@pytest.mark.asyncio
+async def test_cloud_v4_refresh_preview_favorite_and_bundles() -> None:
+    """Verify token refresh, dedicated preview endpoint, favorites, store unwrap, bundles & v3 scenes."""
+    gif_bytes = b"GIF89a\x02\x00\x02\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x02\x84\x51\x00\x3b"
+    calls: dict[str, Any] = {"favorite": None, "associated": False, "refreshed": False}
+
+    async def handle_refresh(request: web.Request) -> web.Response:
+        body = await request.json()
+        assert body["refreshToken"] == "rt-old"
+        calls["refreshed"] = True
+        return web.json_response({"access_token": "tok-new", "refreshToken": "rt-new"})
+
+    async def handle_preview(request: web.Request) -> web.Response:
+        uid = request.match_info["uid"]
+        if uid == "u-bin":
+            return web.Response(body=gif_bytes, content_type="image/gif")
+        if uid == "u-json":
+            return web.json_response({"animated": "https://cdn.example.com/u_json.mp4"})
+        return web.Response(status=404)
+
+    async def handle_user_attr(request: web.Request) -> web.Response:
+        if request.method == "PUT":
+            calls["favorite"] = await request.json()
+            return web.json_response({"ok": True})
+        if request.method == "POST":
+            calls["associated"] = True
+            return web.json_response({"ok": True}, status=201)
+        return web.Response(status=405)
+
+    async def handle_v4_source(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "count": 1,
+                "effects": [
+                    {
+                        "uuid": "u-custom-fav",
+                        "name": "My Fav",
+                        "type": "NATIVE",
+                        "category": "custom",
+                        "userAttributes": {"preferred": True},
+                        "previews": {"2d": {"RGB": {"mp4": "https://cdn.example.com/fav.mp4"}}},
+                    }
+                ],
+                "next_page": None,
+            }
+        )
+
+    async def handle_store(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "storeEffects": [
+                    {
+                        "owned": True,
+                        "bundleOrder": 1,
+                        "effect": {
+                            "uuid": "u-store-1",
+                            "name": "Aurora Store",
+                            "type": "MEDIA",
+                            "tags": ["Winter"],
+                            "previews": {"2d": {"RGB": {"mp4": "https://cdn.example.com/store1.mp4"}}},
+                        },
+                    }
+                ]
+            }
+        )
+
+    async def handle_shared_top(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "effects": [
+                    {
+                        "uuid": "u-shared-1",
+                        "name": "Community Burst",
+                        "type": "MEDIA",
+                        "previews": {"2d": {"RGB": {"mp4": "https://cdn.example.com/shared1.mp4"}}},
+                    }
+                ]
+            }
+        )
+
+    async def handle_bundles(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "bundles": [
+                    {
+                        "id": "b-winter",
+                        "name": "Winter Pack",
+                        "description": "Official winter bundle",
+                        "order": 1,
+                        "themeColor": "#1d4ed8",
+                        "tags": ["Winter"],
+                    }
+                ]
+            }
+        )
+
+    async def handle_bundle_detail(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "id": "b-winter",
+                "effects": ["u-store-1", "u-shared-1"],
+            }
+        )
+
+    async def handle_installations(request: web.Request) -> web.Response:
+        return web.json_response({"installations": [{"id": "inst-1", "name": "Home", "scenes": []}]})
+
+    async def handle_inst_scenes(request: web.Request) -> web.Response:
+        return web.json_response({"scenes": [{"id": "sc-1", "name": "Movie Night"}]})
+
+    async def handle_empty(request: web.Request) -> web.Response:
+        return web.json_response({})
+
+    app = web.Application()
+    app.router.add_post("/v2/auth/refresh", handle_refresh)
+    app.router.add_get("/v4/effects/source/preview/{uid}", handle_preview)
+    app.router.add_put("/v4/effects/source/{uid}/user", handle_user_attr)
+    app.router.add_post("/v4/effects/source/{uid}/user", handle_user_attr)
+    app.router.add_get("/v4/effects/source", handle_v4_source)
+    app.router.add_get("/v4/effects/source/store", handle_store)
+    app.router.add_get("/v4/effects/source/shared/top", handle_shared_top)
+    app.router.add_get("/v4/effects/bundles", handle_bundles)
+    app.router.add_get("/v4/effects/bundles/{bid}", handle_bundle_detail)
+    app.router.add_get("/v2/effects/source", handle_empty)
+    app.router.add_get("/v2/users/me", handle_empty)
+    app.router.add_get("/v2/devices", handle_empty)
+    app.router.add_get("/v2/objects", handle_empty)
+    app.router.add_get("/v3/installations", handle_installations)
+    app.router.add_get("/v3/installations/{iid}/scenes", handle_inst_scenes)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    import custom_components.twinkly_pro.twinkly_client.cloud as cloud_mod
+
+    old_base = cloud_mod.TWINKLY_CLOUD_BASE
+    cloud_mod.TWINKLY_CLOUD_BASE = f"http://127.0.0.1:{port}/v2"
+    try:
+        cloud = TwinklyCloudClient()
+        cloud.set_token("tok-old")
+        cloud.set_refresh_token("rt-old")
+
+        # 1. Token refresh
+        assert await cloud.refresh_access_token() is True
+        assert calls["refreshed"] is True
+        assert cloud.token == "tok-new"
+        assert cloud.refresh_token == "rt-new"
+
+        # 2. Dedicated preview endpoint (direct binary + JSON URL)
+        b_data, b_ext, b_err, b_urls = await cloud.fetch_effect_preview("u-bin")
+        assert b_data == gif_bytes and b_ext == ".gif" and b_err == "" and b_urls == []
+        j_data, j_ext, j_err, j_urls = await cloud.fetch_effect_preview("u-json")
+        assert j_data is None and j_ext == "" and j_urls == ["https://cdn.example.com/u_json.mp4"]
+
+        # 3. Two-way favorite + store associate
+        assert await cloud.set_effect_favorite("u-store-1", True) is True
+        assert calls["favorite"] == {"preferred": True}
+        assert await cloud.associate_store_effect("u-store-1") is True
+        assert calls["associated"] is True
+
+        # 4. Full catalog: store unwrap, shared/top tag, official bundles, preferred favorite & v3 scenes
+        res = await cloud.fetch_cloud_effects_catalog(verbose_log=False)
+        by_uuid = {e["cloud_uuid"]: e for e in res["cloud_effects"]}
+        assert by_uuid["u-custom-fav"]["cloud_favorite"] is True
+        assert by_uuid["u-store-1"]["name"] == "Aurora Store"
+        assert "Community" in by_uuid["u-shared-1"]["tags"]
+        assert res["diagnostics"]["found_official_bundles"] == 1
+        bundle_pack = next(p for p in res["cloud_packs"] if p["id"] == "cloud_bundle_b-winter")
+        assert bundle_pack["official_bundle"] is True
+        assert bundle_pack["effect_ids"] == ["cloud_u-store-1", "cloud_u-shared-1"]
+        assert any(sc["name"] == "Movie Night" for sc in res["cloud_scenes"])
+
+        await cloud.close()
+    finally:
+        cloud_mod.TWINKLY_CLOUD_BASE = old_base
+        await runner.cleanup()
+
 
 
 

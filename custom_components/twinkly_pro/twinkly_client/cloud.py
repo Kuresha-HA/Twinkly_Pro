@@ -1205,6 +1205,23 @@ def _extract_token(data: Any) -> str | None:
     return None
 
 
+def _extract_refresh_token(data: Any) -> str | None:
+    """Extract refresh token from Twinkly Cloud /v2/auth or /v2/auth/refresh response."""
+    if not isinstance(data, dict):
+        return None
+    for key in ("refreshToken", "refresh_token"):
+        val = data.get(key)
+        if isinstance(val, str) and val:
+            return val
+    for nested_key in ("data", "result", "auth", "session"):
+        nested = data.get(nested_key)
+        if isinstance(nested, dict):
+            rt = _extract_refresh_token(nested)
+            if rt:
+                return rt
+    return None
+
+
 _ALLOWED_PREVIEW_EXTS: tuple[str, ...] = (
     ".gif",
     ".webp",
@@ -1558,16 +1575,57 @@ def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
     return p_url, v_url
 
 
+def _unwrap_effect_record(item: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap Twinkly Cloud StoreEffect wrappers (`{effect: {...}, owned, bundleOrder}`)."""
+    inner = item.get("effect")
+    if isinstance(inner, dict):
+        merged = dict(inner)
+        if "owned" in item and "owned" not in merged:
+            merged["owned"] = item["owned"]
+        if "bundleOrder" in item and "bundleOrder" not in merged:
+            merged["bundleOrder"] = item["bundleOrder"]
+        if not merged.get("category"):
+            merged["category"] = "store"
+        return merged
+    return item
+
+
 def _extract_cloud_effect_records(body: Any) -> list[dict[str, Any]]:
-    """Extract list of raw effect dicts from any Twinkly Cloud effects/source response."""
+    """Extract list of raw effect dicts from any Twinkly Cloud effects/source or store response."""
+    raw_list: list[Any] = []
+    if isinstance(body, list):
+        raw_list = body
+    elif isinstance(body, dict):
+        for key in ("effects", "storeEffects", "items", "data", "results"):
+            sub = body.get(key)
+            if isinstance(sub, list):
+                raw_list = sub
+                break
+    return [_unwrap_effect_record(x) for x in raw_list if isinstance(x, dict)]
+
+
+def _extract_cloud_bundles_from_body(body: Any) -> list[dict[str, Any]]:
+    """Extract list of bundle dicts from GET /v4/effects/bundles."""
     if isinstance(body, list):
         return [x for x in body if isinstance(x, dict)]
     if isinstance(body, dict):
-        for key in ("effects", "items", "data", "results"):
+        for key in ("bundles", "items", "data", "results"):
             sub = body.get(key)
             if isinstance(sub, list):
                 return [x for x in sub if isinstance(x, dict)]
     return []
+
+
+def _safe_hex_color(val: Any) -> str:
+    """Validate a #RRGGBB color string (returns '' if invalid)."""
+    s = str(val or "").strip()
+    if len(s) == 7 and s.startswith("#"):
+        try:
+            int(s[1:], 16)
+            return s
+        except ValueError:
+            return ""
+    return ""
 
 
 def _extract_cloud_tags_from_body(body: Any) -> list[str]:
@@ -1645,13 +1703,21 @@ class TwinklyCloudClient:
         self._session = session
         self._owns_session = session is None
         self._token: str | None = None
+        self._refresh_token: str | None = None
 
     @property
     def token(self) -> str | None:
         return self._token
 
+    @property
+    def refresh_token(self) -> str | None:
+        return self._refresh_token
+
     def set_token(self, token: str | None) -> None:
         self._token = token or None
+
+    def set_refresh_token(self, refresh_token: str | None) -> None:
+        self._refresh_token = refresh_token or None
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -1692,11 +1758,41 @@ class TwinklyCloudClient:
                     token = _extract_token(data)
                     if token:
                         self._token = token
+                        rt = _extract_refresh_token(data)
+                        if rt:
+                            self._refresh_token = rt
                         return True
                 else:
                     _LOGGER.debug("Twinkly Cloud /v2/auth returned HTTP %s", resp.status)
         except Exception as err:
             _LOGGER.debug("Twinkly cloud /v2/auth error: %s", err)
+        return False
+
+    async def refresh_access_token(self) -> bool:
+        """Refresh Bearer access token via POST /v2/auth/refresh."""
+        if not self._refresh_token:
+            return False
+        session = await self._ensure_session()
+        try:
+            async with session.post(
+                f"{TWINKLY_CLOUD_BASE}/auth/refresh",
+                json={"refreshToken": self._refresh_token},
+                headers={"Accept": "application/json", "User-Agent": _CLOUD_USER_AGENT},
+                timeout=aiohttp.ClientTimeout(total=10.0, connect=4.0, sock_read=8.0),
+            ) as resp:
+                if resp.status in (200, 201):
+                    data = await resp.json(content_type=None)
+                    token = _extract_token(data)
+                    if token:
+                        self._token = token
+                        new_rt = _extract_refresh_token(data)
+                        if new_rt:
+                            self._refresh_token = new_rt
+                        return True
+                else:
+                    _LOGGER.debug("Twinkly Cloud /v2/auth/refresh returned HTTP %s", resp.status)
+        except Exception as err:
+            _LOGGER.debug("Twinkly Cloud /v2/auth/refresh error: %s", err)
         return False
 
     async def fetch_cloud_inventory(self) -> dict[str, Any]:
@@ -1876,11 +1972,13 @@ class TwinklyCloudClient:
                     paginated_effects[initial_path] = collected
                     _record_ok(initial_path, first_data, count_override=len(collected))
 
-        # Probe real verified Twinkly Cloud endpoints in parallel (v4 first for animated .gif previews)
+        # Probe real verified Twinkly Cloud endpoints in parallel (v4 first for HD .mp4/.gif previews)
         effect_sources = [
             "/v4/effects/source?custom=all&fields=meta",
             "/v4/effects/source?category=custom&all=true&fields=meta",
             "/v4/effects/source?all=true&fields=meta",
+            "/v4/effects/source/store?page=1&limit=100",
+            "/v4/effects/source/shared/top?from=0&limit=50",
             "/v4/effects/source?searchMode=and&all=true&category=store&fields=meta",
             "/v4/effects/source?all=true&category=store",
             "/v2/effects/source?searchMode=and&all=true&category=store",
@@ -1891,11 +1989,76 @@ class TwinklyCloudClient:
             "/v2/devices",
             "/v2/objects",
             "/v3/installations",
+            "/v4/effects/bundles?page=1&limit=50",
         ]
         await asyncio.gather(
             *(_fetch_effects_paginated(p) for p in effect_sources),
             *(_probe_path(p) for p in meta_endpoints),
         )
+
+        # Fetch missing bundle details for official Twinkly bundles (up to 25)
+        raw_bundles = _extract_cloud_bundles_from_body(
+            payloads.get("/v4/effects/bundles?page=1&limit=50")
+        )
+        bundle_details_by_id: dict[str, dict[str, Any]] = {}
+
+        async def _enrich_bundle(b_obj: dict[str, Any]) -> None:
+            bid = str(b_obj.get("id") or b_obj.get("uuid") or "").strip()
+            if not bid:
+                return
+            merged_b = dict(b_obj)
+            has_effs = isinstance(merged_b.get("effects"), list) and len(merged_b["effects"]) > 0
+            if not has_effs:
+                async with sem:
+                    st, b_data = await _get_json(f"/v4/effects/bundles/{bid}")
+                    if st == 200 and isinstance(b_data, dict):
+                        detail_b = b_data.get("bundle") if isinstance(b_data.get("bundle"), dict) else b_data
+                        if isinstance(detail_b, dict):
+                            for k, v in detail_b.items():
+                                if v is not None and (k == "effects" or not merged_b.get(k)):
+                                    merged_b[k] = v
+            bundle_details_by_id[bid] = merged_b
+
+        if raw_bundles:
+            await asyncio.gather(*(_enrich_bundle(b) for b in raw_bundles[:25]))
+
+        # Fetch scenes for discovered installations via /v3/installations/{id}/scenes
+        inst_body_raw = payloads.get("/v3/installations")
+        inst_list_raw = (
+            inst_body_raw
+            if isinstance(inst_body_raw, list)
+            else (
+                inst_body_raw.get("installations") or inst_body_raw.get("data") or []
+                if isinstance(inst_body_raw, dict)
+                else []
+            )
+        )
+        inst_scenes_by_id: dict[str, list[dict[str, Any]]] = {}
+
+        async def _fetch_inst_scenes(inst_id: str) -> None:
+            async with sem:
+                st, sc_data = await _get_json(f"/v3/installations/{inst_id}/scenes")
+                if st != 200 or sc_data is None:
+                    return
+                sc_list = (
+                    sc_data
+                    if isinstance(sc_data, list)
+                    else (
+                        sc_data.get("scenes") or sc_data.get("items") or sc_data.get("data") or []
+                        if isinstance(sc_data, dict)
+                        else []
+                    )
+                )
+                if isinstance(sc_list, list):
+                    inst_scenes_by_id[inst_id] = [s for s in sc_list if isinstance(s, dict)]
+
+        inst_ids = [
+            str(inst.get("id") or inst.get("uuid") or "").strip()
+            for inst in (inst_list_raw if isinstance(inst_list_raw, list) else [])
+            if isinstance(inst, dict) and str(inst.get("id") or inst.get("uuid") or "").strip()
+        ][:10]
+        if inst_ids:
+            await asyncio.gather(*(_fetch_inst_scenes(iid) for iid in inst_ids))
 
         # Merge raw effect records, preferring /v4/effects/source and animated .gif/.webp/.mp4 previews
         merged_raw_by_uuid: dict[str, dict[str, Any]] = {}
@@ -1928,47 +2091,68 @@ class TwinklyCloudClient:
                 return 1
             return 0
 
+        def _ingest_raw_effect(raw_item: dict[str, Any], *, source_path: str = "") -> str:
+            item = _unwrap_effect_record(raw_item)
+            raw_id = str(
+                item.get("uuid")
+                or item.get("id")
+                or item.get("uniqueId")
+                or item.get("unique_id")
+                or item.get("uid")
+                or ""
+            ).strip()
+            if not raw_id:
+                return ""
+            is_shared_src = "/shared/top" in source_path
+            if raw_id not in merged_raw_by_uuid:
+                rec = dict(item)
+                if is_shared_src:
+                    rec["tags"] = _merge_tags(rec.get("tags"), ["Community"])
+                    if not rec.get("category"):
+                        rec["category"] = "shared"
+                merged_raw_by_uuid[raw_id] = rec
+                ordered_uuids.append(raw_id)
+            else:
+                existing = merged_raw_by_uuid[raw_id]
+                # Keep /v4 fields as primary; backfill missing tags/previews/meta
+                incoming_tags = _merge_tags(
+                    item.get("tags") or item.get("categories"),
+                    ["Community"] if is_shared_src else [],
+                )
+                combined_tags = _merge_tags(
+                    existing.get("tags") or existing.get("categories"),
+                    incoming_tags,
+                )
+                if combined_tags:
+                    existing["tags"] = combined_tags
+                if _preview_rank(item) > _preview_rank(existing):
+                    if item.get("previews"):
+                        existing["previews"] = item["previews"]
+                    for pk in ("imageUrl", "image_url", "previewUrl", "preview_url", "videoUrl", "video_url", "gifUrl", "gif_url", "thumbnailUrl", "thumbnail_url"):
+                        if item.get(pk):
+                            existing[pk] = item[pk]
+                elif not existing.get("previews") and item.get("previews"):
+                    existing["previews"] = item["previews"]
+                for fill_k in (
+                    "contentUrl", "content",
+                    "imageUrl", "previewUrl", "preview_url", "videoUrl", "video_url",
+                    "gifUrl", "thumbnailUrl", "layoutTypes", "layoutType", "geometryType",
+                    "userAttributes", "ledProfiles", "section", "category", "type",
+                    "fps", "duration", "description", "packId", "pack_id",
+                ):
+                    if not existing.get(fill_k) and item.get(fill_k):
+                        existing[fill_k] = item[fill_k]
+            return raw_id
+
         for src_path in effect_sources:
             for item in paginated_effects.get(src_path, []):
-                raw_id = str(
-                    item.get("uuid")
-                    or item.get("id")
-                    or item.get("uniqueId")
-                    or item.get("unique_id")
-                    or item.get("uid")
-                    or ""
-                ).strip()
-                if not raw_id:
-                    continue
-                if raw_id not in merged_raw_by_uuid:
-                    merged_raw_by_uuid[raw_id] = dict(item)
-                    ordered_uuids.append(raw_id)
-                else:
-                    existing = merged_raw_by_uuid[raw_id]
-                    # Keep /v4 fields as primary; backfill missing tags/previews/meta
-                    combined_tags = _merge_tags(
-                        existing.get("tags") or existing.get("categories"),
-                        item.get("tags") or item.get("categories"),
-                    )
-                    if combined_tags:
-                        existing["tags"] = combined_tags
-                    if _preview_rank(item) > _preview_rank(existing):
-                        if item.get("previews"):
-                            existing["previews"] = item["previews"]
-                        for pk in ("imageUrl", "image_url", "previewUrl", "preview_url", "videoUrl", "video_url", "gifUrl", "gif_url", "thumbnailUrl", "thumbnail_url"):
-                            if item.get(pk):
-                                existing[pk] = item[pk]
-                    elif not existing.get("previews") and item.get("previews"):
-                        existing["previews"] = item["previews"]
-                    for fill_k in (
-                        "contentUrl", "content",
-                        "imageUrl", "previewUrl", "preview_url", "videoUrl", "video_url",
-                        "gifUrl", "thumbnailUrl", "layoutTypes", "layoutType", "geometryType",
-                        "userAttributes", "ledProfiles", "section", "category", "type",
-                        "fps", "duration", "description", "packId", "pack_id",
-                    ):
-                        if not existing.get(fill_k) and item.get(fill_k):
-                            existing[fill_k] = item[fill_k]
+                _ingest_raw_effect(item, source_path=src_path)
+
+        # Also merge any inline effect objects returned by /v4/effects/bundles
+        for b_obj in bundle_details_by_id.values():
+            for be in b_obj.get("effects") or []:
+                if isinstance(be, dict):
+                    _ingest_raw_effect(be)
 
         # Enrich /v2-only or static/missing records via GET /v4/effects/source/{uuid}?fields=meta
         detail_candidates = [
@@ -2027,7 +2211,9 @@ class TwinklyCloudClient:
                 or user_attrs.get("custom")
             )
             cloud_favorite = bool(
-                user_attrs.get("favorite") or user_attrs.get("isFavorite")
+                user_attrs.get("preferred")
+                or user_attrs.get("favorite")
+                or user_attrs.get("isFavorite")
             )
             geometry_type = str(item.get("geometryType") or item.get("geometry_type") or "").strip().lower()
 
@@ -2152,6 +2338,60 @@ class TwinklyCloudClient:
             )
             seen_pack_ids.add("cloud_pack_my_uploads")
 
+        # Official Twinkly Cloud Bundles from /v4/effects/bundles
+        found_official_bundles = 0
+        known_effect_ids = {e["id"] for e in cloud_effects}
+        sorted_bundles = sorted(
+            bundle_details_by_id.items(),
+            key=lambda kv: (int(kv[1].get("order") or 0), str(kv[1].get("name") or "")),
+        )
+        for bid, b_obj in sorted_bundles:
+            b_eff_ids: list[str] = []
+            seen_be: set[str] = set()
+            for be in b_obj.get("effects") or []:
+                if isinstance(be, str):
+                    ru = be.strip()
+                elif isinstance(be, dict):
+                    inner = _unwrap_effect_record(be)
+                    ru = str(inner.get("uuid") or inner.get("id") or "").strip()
+                else:
+                    ru = ""
+                if not ru:
+                    continue
+                eid = f"cloud_{ru}"
+                if eid in known_effect_ids and eid not in seen_be:
+                    seen_be.add(eid)
+                    b_eff_ids.append(eid)
+            if not b_eff_ids:
+                continue
+            pid = f"cloud_bundle_{bid}"
+            if pid in seen_pack_ids:
+                continue
+            seen_pack_ids.add(pid)
+            b_tags = _merge_tags(b_obj.get("tags") or [], [])
+            theme = _safe_hex_color(b_obj.get("themeColor"))
+            grad = (
+                f"linear-gradient(135deg, #0d0a1a 0%, {theme} 100%)"
+                if theme
+                else "linear-gradient(135deg, #082f49 0%, #6366f1 55%, #ec4899 100%)"
+            )
+            cloud_packs.append(
+                {
+                    "id": pid,
+                    "name": str(b_obj.get("name") or f"Bundle {bid[:6]}"),
+                    "category": str(b_tags[0] if b_tags else "Store"),
+                    "description": str(
+                        b_obj.get("description")
+                        or f"Официальный набор Twinkly ({len(b_eff_ids)} шт.)"
+                    ),
+                    "accent_gradient": grad,
+                    "effect_ids": b_eff_ids,
+                    "source": "cloud_bundle",
+                    "official_bundle": True,
+                }
+            )
+            found_official_bundles += 1
+
         tag_buckets: dict[str, tuple[str, list[str]]] = {}
         for eff in cloud_effects:
             for tn in eff.get("tags") or []:
@@ -2188,31 +2428,28 @@ class TwinklyCloudClient:
             )
 
         cloud_scenes: list[dict[str, Any]] = []
-        inst_body = payloads.get("/v3/installations")
-        inst_list = (
-            inst_body
-            if isinstance(inst_body, list)
-            else (
-                inst_body.get("installations") or inst_body.get("data") or []
-                if isinstance(inst_body, dict)
-                else []
-            )
-        )
-        if isinstance(inst_list, list):
-            for inst in inst_list:
+        seen_scene_ids: set[str] = set()
+
+        def _add_scene_obj(sc: dict[str, Any]) -> None:
+            sname = str(sc.get("name") or sc.get("title") or "").strip()
+            if not sname:
+                return
+            sid = str(sc.get("id") or sc.get("uuid") or sname)
+            if sid in seen_scene_ids:
+                return
+            seen_scene_ids.add(sid)
+            cloud_scenes.append({"id": sid, "name": sname, "source": "cloud"})
+
+        if isinstance(inst_list_raw, list):
+            for inst in inst_list_raw:
                 if not isinstance(inst, dict):
                     continue
                 for sc in inst.get("scenes") or []:
                     if isinstance(sc, dict):
-                        sname = str(sc.get("name") or sc.get("title") or "").strip()
-                        if sname:
-                            cloud_scenes.append(
-                                {
-                                    "id": str(sc.get("id") or sc.get("uuid") or sname),
-                                    "name": sname,
-                                    "source": "cloud",
-                                }
-                            )
+                        _add_scene_obj(sc)
+        for sc_list in inst_scenes_by_id.values():
+            for sc in sc_list:
+                _add_scene_obj(sc)
 
         cloud_tags: list[dict[str, str]] = [
             {"id": tn, "label": tn, "icon": "✨" if tn.lower() == "custom" else "🏷"}
@@ -2270,6 +2507,7 @@ class TwinklyCloudClient:
             "ok_endpoints": ok_endpoints,
             "found_effects": len(cloud_effects),
             "found_packs": len(cloud_packs),
+            "found_official_bundles": found_official_bundles,
             "found_tags": len(cloud_tags),
             "found_scenes": len(cloud_scenes),
             "with_gif_preview": with_gif_preview,
@@ -2369,13 +2607,111 @@ class TwinklyCloudClient:
         self,
         url: str,
         *,
-        max_bytes: int = 10 * 1024 * 1024,
+        max_bytes: int = 25 * 1024 * 1024,
     ) -> tuple[bytes, str] | None:
         """Download a remote preview image/GIF/WebP/MP4 safely (compat wrapper)."""
         data, ext, _ = await self.download_preview_with_reason(url, max_bytes=max_bytes)
         if data is None:
             return None
         return data, ext
+
+    async def fetch_effect_preview(
+        self,
+        source_uuid: str,
+        *,
+        max_bytes: int = 25 * 1024 * 1024,
+    ) -> tuple[bytes | None, str, str, list[str]]:
+        """Query GET /v4/effects/source/preview/{uuid}.
+
+        Returns (media_bytes_or_None, ext, error_reason, candidate_urls).
+        Handles both direct media binary responses and JSON payloads containing preview URLs.
+        """
+        if not self._token or not source_uuid:
+            return None, "", "missing_auth", []
+        session = await self._ensure_session()
+        origin = TWINKLY_CLOUD_BASE[:-3] if TWINKLY_CLOUD_BASE.endswith("/v2") else TWINKLY_CLOUD_ORIGIN
+        url = f"{origin}/v4/effects/source/preview/{source_uuid}"
+        try:
+            async with session.get(
+                url,
+                headers=self._cloud_headers(),
+                timeout=aiohttp.ClientTimeout(total=20.0, connect=4.0, sock_read=15.0),
+            ) as resp:
+                if resp.status != 200:
+                    return None, "", f"http_{resp.status}", []
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit() and int(cl) > max_bytes:
+                    return None, "", "too_large", []
+                ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                data = await resp.read()
+                if not data:
+                    return None, "", "empty", []
+                if len(data) > max_bytes:
+                    return None, "", "too_large", []
+                if ctype == "application/json" or data.lstrip()[:1] in (b"{", b"["):
+                    try:
+                        parsed = json.loads(data.decode("utf-8", errors="replace"))
+                    except Exception:
+                        return None, "", "bad_json", []
+                    urls: list[str] = []
+                    if isinstance(parsed, dict):
+                        _, _, _, extracted = _extract_all_preview_candidates(
+                            {"previews": parsed} if "previews" not in parsed else parsed
+                        )
+                        urls.extend(extracted)
+                        for direct_k in ("animated", "mp4", "video", "gif", "webp", "static", "url", "previewUrl", "preview_url"):
+                            su = _safe_url(parsed.get(direct_k))
+                            if su and su not in urls:
+                                urls.append(su)
+                    elif isinstance(parsed, list):
+                        for entry in parsed:
+                            su = _safe_url(entry)
+                            if su and su not in urls:
+                                urls.append(su)
+                    return None, "", "" if urls else "empty", urls
+                ext = _PREVIEW_CONTENT_TYPE_EXT.get(ctype) or _sniff_media_ext(data)
+                if ext in _ALLOWED_PREVIEW_EXTS:
+                    return data, ext, "", []
+                return None, "", "bad_type", []
+        except Exception as err:
+            _LOGGER.debug("fetch_effect_preview failed for %s: %s", source_uuid, err)
+            return None, "", "net_err", []
+
+    async def set_effect_favorite(self, source_uuid: str, preferred: bool) -> bool:
+        """Update Twinkly Cloud favorite state via PUT /v4/effects/source/{uuid}/user."""
+        if not self._token or not source_uuid:
+            return False
+        session = await self._ensure_session()
+        origin = TWINKLY_CLOUD_BASE[:-3] if TWINKLY_CLOUD_BASE.endswith("/v2") else TWINKLY_CLOUD_ORIGIN
+        try:
+            async with session.put(
+                f"{origin}/v4/effects/source/{source_uuid}/user",
+                json={"preferred": bool(preferred)},
+                headers={**self._cloud_headers(), "Content-Type": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=10.0, connect=4.0, sock_read=8.0),
+            ) as resp:
+                return resp.status in (200, 201, 204)
+        except Exception as err:
+            _LOGGER.debug("set_effect_favorite failed for %s: %s", source_uuid, err)
+            return False
+
+    async def associate_store_effect(self, source_uuid: str) -> bool:
+        """Claim/associate a store effect to the user's account via POST /v4/effects/source/{uuid}/user."""
+        if not self._token or not source_uuid:
+            return False
+        session = await self._ensure_session()
+        origin = TWINKLY_CLOUD_BASE[:-3] if TWINKLY_CLOUD_BASE.endswith("/v2") else TWINKLY_CLOUD_ORIGIN
+        try:
+            async with session.post(
+                f"{origin}/v4/effects/source/{source_uuid}/user",
+                json={},
+                headers={**self._cloud_headers(), "Content-Type": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=10.0, connect=4.0, sock_read=8.0),
+            ) as resp:
+                return resp.status in (200, 201, 204)
+        except Exception as err:
+            _LOGGER.debug("associate_store_effect failed for %s: %s", source_uuid, err)
+            return False
 
     async def compile_cloud_effect(
         self,

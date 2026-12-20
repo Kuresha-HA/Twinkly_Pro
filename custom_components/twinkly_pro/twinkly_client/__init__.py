@@ -26,6 +26,7 @@ from .effect_cache import CachedMovie, TwinklyMovieCache
 from .models import (
     KNOWN_MUSIC_DRIVER_NAMES,
     KNOWN_MUSIC_MOODS,
+    KNOWN_MUSIC_MOOD_COLORS,
     DeviceBrightness,
     DeviceCapabilities,
     DeviceColor,
@@ -79,6 +80,7 @@ __all__ = [
     "GestaltInfo",
     "KNOWN_MUSIC_DRIVER_NAMES",
     "KNOWN_MUSIC_MOODS",
+    "KNOWN_MUSIC_MOOD_COLORS",
     "KNOWN_PRESETS",
     "LedCoordinate",
     "MAX_DURATION",
