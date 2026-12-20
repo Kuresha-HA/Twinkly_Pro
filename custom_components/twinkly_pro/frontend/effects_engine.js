@@ -1,5 +1,5 @@
 /**
- * Twinkly Studio Pro v0.9.2 — Adaptive-Resolution HD Effect Shader Engine (56 Shaders)
+ * Twinkly Studio Pro v0.10.0 — Adaptive-Resolution HD Effect Shader Engine (80 Shaders)
  * Mirrors Python twinkly_client/movie_encoder.py with 3 mobile-app render styles:
  *   - "hd_shader": silky-smooth high-res ImageData (88x88 tiles / 160x160 preview)
  *   - "pixel_matrix": crisp glowing LED matrix squares (88x88 tiles / 160x160 preview)
@@ -33,6 +33,8 @@ export const PIXEL_ART_PRESETS = new Set([
   "matrix_rain",
   "neon_grid",
   "equalizer_bars",
+  "music_waterfall_geq",
+  "mapped_bouncing_balls",
 ]);
 
 export const FINE_PARTICLE_PRESETS = new Set([
@@ -567,6 +569,293 @@ export function computeEffectColor(preset, idx, nx, ny, nz, inBounds, phase, par
       const sp = Math.pow(Math.max(0, (tw - 0.80) / 0.20), 2);
       const col = idx % 3 === 0 ? c1 : idx % 3 === 1 ? c2 : c3;
       return [Math.min(255, Math.round(col[0] * sp + 4)), Math.min(255, Math.round(col[1] * sp + 4)), Math.min(255, Math.round(col[2] * sp + 10))];
+    }
+
+    // 8 New Music / Audio-Reactive Shaders (WLED SR & LedFx inspired)
+    case "music_gravcentric": {
+      const vol = 0.2 + 0.72 * (0.55 * (0.5 + 0.5 * Math.sin(t * 2.4 * tau)) + 0.45 * (0.5 + 0.5 * Math.cos(t * 3.7 * tau + 0.8)));
+      const peak = Math.min(0.98, vol + 0.14 * Math.abs(Math.sin(t * 1.2 * tau)));
+      const d = Math.abs(ny - 0.5) * 2;
+      if (d <= vol) return hsvToRgb(d * 0.55 + t * 0.35 + nx * 0.12, 0.96, 1 - d * 0.25);
+      if (Math.abs(d - peak) < 0.08) return [255, 255, 255];
+      return [6, 6, 18];
+    }
+    case "music_energy_burst": {
+      const bass = 0.25 + 0.7 * Math.pow(Math.max(0, Math.sin(t * 2 * tau)), 2);
+      const mid = 0.2 + 0.65 * (0.5 + 0.5 * Math.sin(t * 3.1 * tau + 1.2));
+      const high = 0.15 + 0.6 * (0.5 + 0.5 * Math.cos(t * 4.5 * tau));
+      const dc = Math.abs(nx - 0.5) * 2;
+      const dv = Math.abs(ny - 0.5) * 2;
+      const rCh = c1[0] * Math.max(0, 1 - dc / Math.max(0.05, bass));
+      const gCh = c2[1] * Math.max(0, 1 - dv / Math.max(0.05, mid));
+      const bCh = c3[2] * Math.max(0, 1 - Math.hypot(dc, dv) / Math.max(0.08, high * 1.4));
+      return [
+        Math.min(255, Math.round(rCh + gCh * 0.35)),
+        Math.min(255, Math.round(rCh * 0.25 + gCh + bCh * 0.4)),
+        Math.min(255, Math.round(bCh + rCh * 0.3 + gCh * 0.25)),
+      ];
+    }
+    case "music_scroll_flow": {
+      const dc = Math.hypot(nx - 0.5, ny - 0.5) * 2;
+      const beatWave = Math.sin((dc * 2.6 * scale - t * 2.8) * tau);
+      const bassEnv = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(t * 2 * tau - dc * 2));
+      const v = (0.5 + 0.5 * beatWave) * bassEnv;
+      return v > 0.5 ? lerp(c2, c1, (v - 0.5) * 2) : lerp(c3, c2, v * 2);
+    }
+    case "music_wavelength": {
+      const fBass = Math.sin((nx * 2 * scale - t * 2.2) * tau);
+      const fMid = Math.sin((nx * 4.5 * scale + t * 3.1) * tau);
+      const fHigh = Math.cos((nx * 7 * scale - t * 4) * tau);
+      const waveY = 0.5 + 0.22 * fBass + 0.14 * fMid + 0.08 * fHigh;
+      const glow = Math.max(0, 1 - Math.abs(ny - waveY) * 5);
+      return hsvToRgb(nx * 0.8 + t * 0.45 + 0.15 * fMid, 0.94, 0.1 + 0.9 * Math.pow(glow, 1.4));
+    }
+    case "music_pitch_spectrum": {
+      const band = nx * 6 * scale;
+      const bIdx = Math.floor(band);
+      const env = 0.2 + 0.78 * (0.5 + 0.5 * Math.sin((t * (1.8 + (bIdx % 4) * 0.6) + bIdx * 0.9) * tau));
+      if (ny <= env) return hsvToRgb(band / 6 + t * 0.18 + ny * 0.18, 0.95, 0.45 + 0.55 * (ny / Math.max(0.1, env)));
+      const trail = Math.max(0, 1 - (ny - env) * 4.5) * 0.35;
+      return hsvToRgb(band / 6 + t * 0.18, 0.9, trail);
+    }
+    case "music_bpm_strobe": {
+      const slot = Math.floor(t * 4);
+      const sub = ((t * 4) % 1 + 1) % 1;
+      const flash = Math.pow(Math.max(0, 1 - sub * 5), 2);
+      const onBeat = slot % 2 === 0 || (sub < 0.2 && slot % 4 === 3);
+      if (onBeat && flash > 0.05) {
+        const col = slot % 3 === 0 ? c1 : slot % 3 === 1 ? c2 : [255, 255, 255];
+        return [Math.round(col[0] * flash), Math.round(col[1] * flash), Math.round(col[2] * flash)];
+      }
+      return [Math.round(c3[0] * 0.08), Math.round(c3[1] * 0.08), Math.round(c3[2] * 0.12)];
+    }
+    case "music_audio_halo": {
+      const dx = nx - 0.5, dy = ny - 0.5;
+      const dist = Math.hypot(dx, dy) * 2;
+      const ang = ((Math.atan2(dy, dx) / tau) % 1 + 1) % 1;
+      const sector = Math.floor(ang * 12);
+      const amp = 0.26 + 0.52 * (0.5 + 0.5 * Math.sin((t * (2 + (sector % 3) * 0.7) + sector * 0.55) * tau));
+      if (Math.abs(dist - amp) < 0.11) return hsvToRgb(ang + t * 0.3, 0.96, 1.0);
+      if (dist < 0.24 * (0.7 + 0.3 * Math.sin(t * 2 * tau))) return lerp(c1, [255, 255, 255], 0.4);
+      const fade = Math.max(0, 1 - dist * 1.1) * 0.18;
+      return [Math.round(c3[0] * fade), Math.round(c3[1] * fade), Math.round(c3[2] * fade)];
+    }
+    case "music_waterfall_geq": {
+      const band = Math.min(11, Math.max(0, Math.floor(nx * 12)));
+      const lvlNow = 0.15 + 0.8 * (0.5 + 0.5 * Math.sin((t * (1.7 + (band % 5) * 0.45) + band * 0.65) * tau));
+      const lvlHist = 0.15 + 0.8 * (0.5 + 0.5 * Math.sin(((t - ny * 0.32) * (1.7 + (band % 5) * 0.45) + band * 0.65) * tau));
+      if (ny < 0.14) return hsvToRgb(band / 12 + t * 0.12, 0.95, lvlNow);
+      if (Math.abs(ny - lvlNow) < 0.055) return [255, 255, 255];
+      return hsvToRgb(band / 12 + ny * 0.22 + t * 0.15, 0.92, lvlHist * Math.max(0.08, 1 - ny * 0.72));
+    }
+
+    // 8 New 2D Mapped Shaders (WLED 2D, Pixelblaze 2D, FastLED inspired)
+    case "mapped_lissajous": {
+      let best = 0, bestU = 0;
+      for (let k = 0; k < 14; k++) {
+        const tk = t * 1.15 - k * 0.032;
+        const lx = 0.5 + 0.38 * Math.sin((3 * tk * scale + 0.5) * tau * 0.35);
+        const ly = 0.5 + 0.38 * Math.sin(2 * tk * scale * tau * 0.35);
+        const wk = Math.max(0, 1 - Math.hypot(nx - lx, ny - ly) / 0.11) * (1 - k / 15);
+        if (wk > best) { best = wk; bestU = k / 14; }
+      }
+      if (best > 0.04) return lerp(c1, c2, bestU);
+      return [Math.round(c3[0] * 0.06), Math.round(c3[1] * 0.06), Math.round(c3[2] * 0.12)];
+    }
+    case "mapped_dna_spiral": {
+      const ang = (ny * 2.4 * scale - t * 0.9) * tau;
+      const sx1 = 0.5 + 0.32 * Math.sin(ang);
+      const sx2 = 0.5 - 0.32 * Math.sin(ang);
+      const g1 = Math.max(0, 1 - Math.abs(nx - sx1) * 7.5);
+      const g2 = Math.max(0, 1 - Math.abs(nx - sx2) * 7.5);
+      const rungRow = Math.abs((((ny * 8 * scale - t * 2.5) % 1) + 1) % 1 - 0.5);
+      const loX = Math.min(sx1, sx2), hiX = Math.max(sx1, sx2);
+      const rung = rungRow < 0.16 && nx >= loX && nx <= hiX ? 1 - rungRow * 6 : 0;
+      return [
+        Math.min(255, Math.round(c1[0] * g1 + c2[0] * g2 + c3[0] * rung * 0.85)),
+        Math.min(255, Math.round(c1[1] * g1 + c2[1] * g2 + c3[1] * rung * 0.85)),
+        Math.min(255, Math.round(c1[2] * g1 + c2[2] * g2 + c3[2] * rung * 0.85)),
+      ];
+    }
+    case "mapped_metaballs_2d": {
+      const b1x = 0.5 + 0.28 * Math.sin(t * 0.9 * tau), b1y = 0.5 + 0.28 * Math.cos(t * 1.1 * tau);
+      const b2x = 0.5 + 0.3 * Math.cos(t * 0.7 * tau + 1), b2y = 0.5 + 0.25 * Math.sin(t * 1.3 * tau + 0.5);
+      const b3x = 0.5 + 0.22 * Math.sin(t * 1.4 * tau + 2.4), b3y = 0.5 + 0.3 * Math.cos(t * 0.8 * tau + 2);
+      const field = (
+        0.022 / (Math.pow(nx - b1x, 2) + Math.pow(ny - b1y, 2) + 0.015) +
+        0.022 / (Math.pow(nx - b2x, 2) + Math.pow(ny - b2y, 2) + 0.015) +
+        0.018 / (Math.pow(nx - b3x, 2) + Math.pow(ny - b3y, 2) + 0.015)
+      ) * Math.max(0.5, scale * 0.8);
+      const normF = Math.max(0, Math.min(1, (field - 0.85) * 0.65));
+      if (normF > 0.15) return hsvToRgb(normF * 0.45 + t * 0.22 + (nx - ny) * 0.12, 0.92, Math.min(1, normF * 1.25));
+      return [8, 6, 22];
+    }
+    case "mapped_raindrops_2d": {
+      let energy = 0;
+      for (let ri = 0; ri < 3; ri++) {
+        const lt = ((t * (0.65 + ri * 0.12) + ri * 0.333) % 1 + 1) % 1;
+        const slot = Math.floor(t * 0.65 + ri * 0.333);
+        const cx = 0.2 + (((ri * 37 + slot * 53) % 60) + 60) % 60 / 100;
+        const cy = 0.2 + (((ri * 29 + slot * 41) % 60) + 60) % 60 / 100;
+        const ringD = Math.abs(Math.hypot(nx - cx, ny - cy) - lt * 0.55);
+        if (ringD < 0.065) energy += (1 - ringD / 0.065) * (1 - lt);
+      }
+      const e = Math.max(0, Math.min(1, energy));
+      return lerp([5, 14, 34], e < 0.6 ? c2 : c1, e);
+    }
+    case "mapped_sun_radiation": {
+      const dx = nx - 0.5, dy = ny - 0.5;
+      const dist = Math.hypot(dx, dy) * 2;
+      const rays = 0.5 + 0.5 * Math.sin(Math.atan2(dy, dx) * 10 * scale - t * 2 * tau + dist * 4);
+      const flare = Math.max(0, Math.min(1, Math.max(0, 1 - dist * 0.85) * 0.72 + rays * (1 - Math.min(1, dist)) * 0.62));
+      if (flare > 0.72) return lerp([255, 190, 40], [255, 255, 220], (flare - 0.72) / 0.28);
+      if (flare > 0.32) return lerp(c1, [255, 190, 40], (flare - 0.32) / 0.4);
+      return lerp([20, 4, 2], c1, flare / 0.32);
+    }
+    case "mapped_julia_fractal": {
+      let zx = (nx - 0.5) * (2.6 / Math.max(0.4, scale));
+      let zy = (ny - 0.5) * (2.6 / Math.max(0.4, scale));
+      const cr = 0.7885 * Math.cos(t * 0.45 * tau);
+      const ci = 0.7885 * Math.sin(t * 0.45 * tau);
+      let iters = 0;
+      const maxIter = 10;
+      while (zx * zx + zy * zy < 4 && iters < maxIter) {
+        const nxt = zx * zx - zy * zy + cr;
+        zy = 2 * zx * zy + ci;
+        zx = nxt;
+        iters++;
+      }
+      if (iters === maxIter) return [Math.round(c3[0] * 0.2), Math.round(c3[1] * 0.2), Math.round(c3[2] * 0.35)];
+      const frac = iters / maxIter;
+      return hsvToRgb(frac * 0.85 + t * 0.22, 0.94, 0.25 + 0.75 * frac);
+    }
+    case "mapped_bouncing_balls": {
+      let br = 6, bg = 6, bb = 18;
+      for (let bi = 0; bi < 4; bi++) {
+        const bx = 0.16 + bi * 0.22 + 0.05 * Math.sin((t * 0.7 + bi) * tau);
+        const bounce = Math.abs(Math.sin((t * (1.25 + bi * 0.22) + bi * 0.41) * Math.PI));
+        const by = 0.1 + 0.78 * Math.pow(bounce, 0.72);
+        const d = Math.hypot(nx - bx, ny - by);
+        if (d < 0.12) {
+          const k = Math.pow(1 - d / 0.12, 1.3);
+          const col = bi % 3 === 0 ? c1 : bi % 3 === 1 ? c2 : c3;
+          br = Math.max(br, Math.min(255, Math.round(col[0] * k + 35 * k * k * k)));
+          bg = Math.max(bg, Math.min(255, Math.round(col[1] * k + 35 * k * k * k)));
+          bb = Math.max(bb, Math.min(255, Math.round(col[2] * k + 35 * k * k * k)));
+        }
+      }
+      return [br, bg, bb];
+    }
+    case "mapped_twinklefox": {
+      const seed = ((idx * 2654435761) >>> 0) / 0xffffffff;
+      const tw = Math.pow(0.5 + 0.5 * Math.sin((t * (0.7 + (idx % 7) * 0.18) + seed * 6) * tau), 2.6);
+      const palPos = (((seed + ny * 0.35 + t * 0.15) % 1) + 1) % 1;
+      const col = palPos < 0.33
+        ? lerp(c1, c2, palPos * 3)
+        : palPos < 0.66
+        ? lerp(c2, c3, (palPos - 0.33) * 3)
+        : lerp(c3, [255, 244, 214], (palPos - 0.66) * 3);
+      return [Math.min(255, Math.round(col[0] * tw + 6)), Math.min(255, Math.round(col[1] * tw + 5)), Math.min(255, Math.round(col[2] * tw + 12))];
+    }
+
+    // 8 New True 3D Volumetric Shaders (depend genuinely on nz!)
+    case "vol3d_rotating_plane": {
+      const dx = nx - 0.5, dy = ny - 0.5, dz = nz - 0.5;
+      const angY = t * 0.85 * tau, angX = Math.sin(t * 0.45 * tau) * 0.9;
+      const sd = dx * Math.cos(angY) * Math.cos(angX) + dy * Math.sin(angX) + dz * Math.sin(angY) * Math.cos(angX);
+      if (Math.abs(sd) < 0.085 / Math.max(0.5, scale * 0.7)) return [255, 250, 235];
+      if (sd > 0) { const f = Math.max(0.22, 1 - sd * 1.4); return [Math.round(c1[0] * f), Math.round(c1[1] * f), Math.round(c1[2] * f)]; }
+      const f = Math.max(0.22, 1 + sd * 1.4);
+      return [Math.round(c2[0] * f), Math.round(c2[1] * f), Math.round(c2[2] * f)];
+    }
+    case "vol3d_expanding_spheres": {
+      const d3 = Math.hypot(nx - 0.5, ny - 0.5, nz - 0.5) * 2;
+      const wave = 0.5 + 0.5 * Math.sin((d3 * 3 * scale - t * 2) * tau);
+      return hsvToRgb(d3 * 0.45 + t * 0.25, 0.94, 0.1 + 0.9 * Math.pow(wave, 2.2));
+    }
+    case "vol3d_barber_pole": {
+      const az = Math.atan2(nz - 0.5, nx - 0.5) / tau;
+      const st = (((az * 2 + ny * 1.8 * scale - t * 1.1) % 1) + 1) % 1;
+      return st < 0.34 ? c1 : st < 0.66 ? [250, 245, 240] : c2;
+    }
+    case "vol3d_beacon_lighthouse": {
+      const az = Math.atan2(nz - 0.5, nx - 0.5);
+      const beamAng = t * 1.2 * tau;
+      const diff1 = Math.abs(Math.atan2(Math.sin(az - beamAng), Math.cos(az - beamAng)));
+      const diff2 = Math.abs(Math.atan2(Math.sin(az - (beamAng + Math.PI)), Math.cos(az - (beamAng + Math.PI))));
+      const b1 = Math.pow(Math.max(0, 1 - diff1 / 0.55), 2);
+      const b2 = Math.pow(Math.max(0, 1 - diff2 / 0.55), 2);
+      return [
+        Math.min(255, Math.round(c1[0] * b1 + c2[0] * b2 + 8)),
+        Math.min(255, Math.round(c1[1] * b1 + c2[1] * b2 + 8)),
+        Math.min(255, Math.round(c1[2] * b1 + c2[2] * b2 + 20)),
+      ];
+    }
+    case "vol3d_gyro_rings": {
+      const dx = nx - 0.5, dy = ny - 0.5, dz = nz - 0.5;
+      const a1 = t * 0.9 * tau, a2 = t * 1.25 * tau, a3 = t * 0.65 * tau;
+      const y1 = dy * Math.cos(a1) - dz * Math.sin(a1), z1 = dy * Math.sin(a1) + dz * Math.cos(a1);
+      const g1 = Math.max(0, 1 - Math.hypot(Math.hypot(dx, y1) - 0.36, z1) * 9);
+      const x2 = dx * Math.cos(a2) - dz * Math.sin(a2), z2 = dx * Math.sin(a2) + dz * Math.cos(a2);
+      const g2 = Math.max(0, 1 - Math.hypot(Math.hypot(dy, z2) - 0.32, x2) * 9);
+      const x3 = dx * Math.cos(a3) - dy * Math.sin(a3), y3 = dx * Math.sin(a3) + dy * Math.cos(a3);
+      const g3 = Math.max(0, 1 - Math.hypot(Math.hypot(x3, dz) - 0.28, y3) * 9);
+      return [
+        Math.min(255, Math.round(c1[0] * g1 + c2[0] * g2 + c3[0] * g3 + 6)),
+        Math.min(255, Math.round(c1[1] * g1 + c2[1] * g2 + c3[1] * g3 + 6)),
+        Math.min(255, Math.round(c1[2] * g1 + c2[2] * g2 + c3[2] * g3 + 16)),
+      ];
+    }
+    case "vol3d_cube_wireframe": {
+      const dx = nx - 0.5, dy = ny - 0.5, dz = nz - 0.5;
+      const ay = t * 0.55 * tau, ax = t * 0.35 * tau;
+      const rx = dx * Math.cos(ay) - dz * Math.sin(ay);
+      const rz0 = dx * Math.sin(ay) + dz * Math.cos(ay);
+      const ry = dy * Math.cos(ax) - rz0 * Math.sin(ax);
+      const rz = dy * Math.sin(ax) + rz0 * Math.cos(ax);
+      const edge = (Math.abs(rx) < 0.055 ? 1 : 0) + (Math.abs(ry) < 0.055 ? 1 : 0) + (Math.abs(rz) < 0.055 ? 1 : 0);
+      if (edge >= 2) return [255, 255, 255];
+      const oct = (rx >= 0 ? 1 : 0) + (ry >= 0 ? 2 : 0) + (rz >= 0 ? 4 : 0);
+      return hsvToRgb(oct / 8 + t * 0.2, 0.9, 0.72);
+    }
+    case "vol3d_volumetric_fireworks": {
+      let br = 6, bg = 6, bb = 18;
+      for (let bi = 0; bi < 3; bi++) {
+        const lt = ((t * 0.75 + bi * 0.333) % 1 + 1) % 1;
+        const cx = 0.25 + bi * 0.25;
+        const cy = 0.35 + 0.3 * Math.sin(bi * 2.1 + 0.5);
+        const cz = 0.25 + ((bi * 0.3) % 0.5);
+        if (lt < 0.2) {
+          if (Math.hypot(nx - cx, ny - (lt / 0.2) * cy, nz - cz) < 0.09) br = bg = bb = 255;
+        } else {
+          const prog = (lt - 0.2) / 0.8;
+          const shell = Math.abs(Math.hypot(nx - cx, ny - (cy - prog * 0.14), nz - cz) - prog * 0.48);
+          if (shell < 0.075) {
+            const [r, g, b] = hsvToRgb(bi * 0.31 + t * 0.25, 0.95, (1 - prog) * (1 - shell / 0.075));
+            br = Math.max(br, r); bg = Math.max(bg, g); bb = Math.max(bb, b);
+          }
+        }
+      }
+      return [br, bg, bb];
+    }
+    case "vol3d_starfield_warp": {
+      const dx = nx - 0.5, dy = ny - 0.5;
+      const r2 = Math.hypot(dx, dy);
+      const ang = ((Math.atan2(dy, dx) / tau) % 1 + 1) % 1;
+      const sector = Math.floor(ang * 16);
+      const zFlow = (((nz + t * (1.4 + (sector % 4) * 0.3)) % 1) + 1) % 1;
+      const streak = Math.sin((r2 * 4 * scale - t * 2.6 + sector * 0.7) * tau);
+      if (streak > 0.78 && zFlow > 0.35) {
+        const k = ((streak - 0.78) / 0.22) * zFlow;
+        const col = sector % 2 === 0 ? c2 : c1;
+        return [
+          Math.min(255, Math.round(col[0] * k + 80 * k * k)),
+          Math.min(255, Math.round(col[1] * k + 80 * k * k)),
+          Math.min(255, Math.round(col[2] * k + 110 * k * k)),
+        ];
+      }
+      const glow = zFlow * 0.08;
+      return [Math.min(255, Math.round(c3[0] * glow + 4)), Math.min(255, Math.round(c3[1] * glow + 6)), Math.min(255, Math.round(c3[2] * glow + 18))];
     }
     default:
       return hsvToRgb(ny + t, 1.0, 1.0);

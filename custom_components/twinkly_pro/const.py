@@ -6,7 +6,7 @@ from typing import Final
 
 DOMAIN: Final = "twinkly_pro"
 NAME: Final = "Twinkly Pro"
-VERSION: Final = "0.9.2"
+VERSION: Final = "0.10.0"
 
 # Configuration keys
 CONF_DEVICES: Final = "devices"
@@ -146,6 +146,33 @@ BUILTIN_EFFECT_PRESETS: Final[dict[str, str]] = {
     "checkered_flag": "Checkered Flag",
     "scanner": "Laser Scanner",
     "fine_sparkles": "Fine Point Sparkles",
+    # 8 New Music / Audio-Reactive presets (WLED Sound Reactive & LedFx inspired)
+    "music_gravcentric": "Music: Gravcentric (WLED)",
+    "music_energy_burst": "Music: Energy Burst (LedFx)",
+    "music_scroll_flow": "Music: Scroll Flow (LedFx)",
+    "music_wavelength": "Music: Wavelength (LedFx)",
+    "music_pitch_spectrum": "Music: Pitch Spectrum (LedFx)",
+    "music_bpm_strobe": "Music: BPM Strobe (LedFx)",
+    "music_audio_halo": "Music: Radial Audio Halo",
+    "music_waterfall_geq": "Music: 2D GEQ Waterfall (WLED)",
+    # 8 New 2D Mapped presets (WLED 2D, Pixelblaze 2D, FastLED inspired)
+    "mapped_lissajous": "2D Lissajous Curves (WLED)",
+    "mapped_dna_spiral": "2D DNA Double Spiral (WLED)",
+    "mapped_metaballs_2d": "2D Liquid Metaballs (Pixelblaze)",
+    "mapped_raindrops_2d": "2D Raindrops & Ripples (WLED)",
+    "mapped_sun_radiation": "2D Sun Radiation (WLED)",
+    "mapped_julia_fractal": "2D Julia Fractal Flow",
+    "mapped_bouncing_balls": "2D Gravity Bouncing Balls (FastLED)",
+    "mapped_twinklefox": "TwinkleFOX Pride (FastLED)",
+    # 8 New True 3D Volumetric presets (standupmaths/xmastree, Pixelblaze 3D SDF)
+    "vol3d_rotating_plane": "3D Rotating Plane Sweep (XmasTree)",
+    "vol3d_expanding_spheres": "3D Expanding Spheres (3D SDF)",
+    "vol3d_barber_pole": "3D Volumetric Barber Pole",
+    "vol3d_beacon_lighthouse": "3D Lighthouse Beacon",
+    "vol3d_gyro_rings": "3D Gyroscope Rings (Pixelblaze 3D)",
+    "vol3d_cube_wireframe": "3D Rotating Cube & Octants",
+    "vol3d_volumetric_fireworks": "3D Volumetric Fireworks",
+    "vol3d_starfield_warp": "3D Starfield Warp",
 }
 
 MUSIC_PRESET_KEYS: Final[tuple[str, ...]] = (
@@ -157,6 +184,14 @@ MUSIC_PRESET_KEYS: Final[tuple[str, ...]] = (
     "music_psychedelica",
     "music_red_vertigo",
     "music_dancing_bands",
+    "music_gravcentric",
+    "music_energy_burst",
+    "music_scroll_flow",
+    "music_wavelength",
+    "music_pitch_spectrum",
+    "music_bpm_strobe",
+    "music_audio_halo",
+    "music_waterfall_geq",
 )
 
 # Services

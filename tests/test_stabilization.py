@@ -383,3 +383,49 @@ async def test_client_get_layout_retries_after_transient_error() -> None:
     third = await client.get_layout()
     assert third is second
     assert client._request.await_count == 2
+
+
+def test_builtin_and_known_presets_parity() -> None:
+    """All 80 BUILTIN_EFFECT_PRESETS and 16 MUSIC_PRESET_KEYS must exist in KNOWN_PRESETS."""
+    from custom_components.twinkly_pro.const import (
+        BUILTIN_EFFECT_PRESETS,
+        MUSIC_PRESET_KEYS,
+    )
+    from custom_components.twinkly_pro.twinkly_client import KNOWN_PRESETS
+
+    assert len(KNOWN_PRESETS) == 80
+    assert len(BUILTIN_EFFECT_PRESETS) == 80
+    assert set(BUILTIN_EFFECT_PRESETS.keys()) == KNOWN_PRESETS
+    assert len(MUSIC_PRESET_KEYS) == 16
+    assert set(MUSIC_PRESET_KEYS).issubset(KNOWN_PRESETS)
+
+
+def test_vol3d_shaders_depend_on_z_axis() -> None:
+    """Every true 3D volumetric shader must produce distinct colors for front vs back Z."""
+    from custom_components.twinkly_pro.twinkly_client import (
+        KNOWN_PRESETS,
+        generate_effect_frame,
+    )
+
+    vol3d_keys = sorted(k for k in KNOWN_PRESETS if k.startswith("vol3d_"))
+    assert len(vol3d_keys) == 8
+
+    for preset in vol3d_keys:
+        diff_found = False
+        for phase in (0.05, 0.22, 0.41, 0.63, 0.81):
+            f_front = generate_effect_frame(
+                preset=preset,
+                normalized_coords=[(0.72, 0.52, 0.12, True)],
+                phase=phase,
+                bytes_per_led=3,
+            )
+            f_back = generate_effect_frame(
+                preset=preset,
+                normalized_coords=[(0.72, 0.52, 0.55, True)],
+                phase=phase,
+                bytes_per_led=3,
+            )
+            if f_front != f_back:
+                diff_found = True
+                break
+        assert diff_found, f"3D shader '{preset}' did not vary along the Z axis"

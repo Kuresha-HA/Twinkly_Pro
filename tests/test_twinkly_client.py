@@ -1115,11 +1115,11 @@ def test_three_fit_modes_and_contain_air_borders() -> None:
     assert len(uid) == 36
 
 
-def test_all_56_presets_compile_cleanly() -> None:
-    """Verify every single preset in KNOWN_PRESETS (56 total) compiles without errors."""
+def test_all_80_presets_compile_cleanly() -> None:
+    """Verify every single preset in KNOWN_PRESETS (80 total) compiles without errors."""
     from custom_components.twinkly_pro.twinkly_client import KNOWN_PRESETS
 
-    assert len(KNOWN_PRESETS) == 56
+    assert len(KNOWN_PRESETS) == 80
     coords = DeviceLayout.create_default_tree_coordinates(32)
     for preset in sorted(KNOWN_PRESETS):
         raw, frames, uid = compile_procedural_movie(

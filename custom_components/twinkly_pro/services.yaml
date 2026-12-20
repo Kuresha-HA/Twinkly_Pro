@@ -42,7 +42,7 @@ upload_generated_movie:
         text:
     preset:
       name: Effect Preset
-      description: Procedural 2D/3D generator preset (56 built-in presets).
+      description: Procedural 2D/3D generator preset (80 built-in presets).
       required: true
       default: "rainbow_wave"
       selector:
@@ -104,6 +104,30 @@ upload_generated_movie:
             - "checkered_flag"
             - "scanner"
             - "fine_sparkles"
+            - "music_gravcentric"
+            - "music_energy_burst"
+            - "music_scroll_flow"
+            - "music_wavelength"
+            - "music_pitch_spectrum"
+            - "music_bpm_strobe"
+            - "music_audio_halo"
+            - "music_waterfall_geq"
+            - "mapped_lissajous"
+            - "mapped_dna_spiral"
+            - "mapped_metaballs_2d"
+            - "mapped_raindrops_2d"
+            - "mapped_sun_radiation"
+            - "mapped_julia_fractal"
+            - "mapped_bouncing_balls"
+            - "mapped_twinklefox"
+            - "vol3d_rotating_plane"
+            - "vol3d_expanding_spheres"
+            - "vol3d_barber_pole"
+            - "vol3d_beacon_lighthouse"
+            - "vol3d_gyro_rings"
+            - "vol3d_cube_wireframe"
+            - "vol3d_volumetric_fireworks"
+            - "vol3d_starfield_warp"
     duration_seconds:
       name: Loop Duration (s)
       description: Duration of the generated movie loop in seconds.
@@ -199,7 +223,7 @@ start_rt_effect:
         text:
     preset:
       name: Effect Preset
-      description: Procedural 2D/3D generator preset (56 built-in presets).
+      description: Procedural 2D/3D generator preset (80 built-in presets).
       required: true
       default: "rainbow_wave"
       selector:
@@ -261,6 +285,30 @@ start_rt_effect:
             - "checkered_flag"
             - "scanner"
             - "fine_sparkles"
+            - "music_gravcentric"
+            - "music_energy_burst"
+            - "music_scroll_flow"
+            - "music_wavelength"
+            - "music_pitch_spectrum"
+            - "music_bpm_strobe"
+            - "music_audio_halo"
+            - "music_waterfall_geq"
+            - "mapped_lissajous"
+            - "mapped_dna_spiral"
+            - "mapped_metaballs_2d"
+            - "mapped_raindrops_2d"
+            - "mapped_sun_radiation"
+            - "mapped_julia_fractal"
+            - "mapped_bouncing_balls"
+            - "mapped_twinklefox"
+            - "vol3d_rotating_plane"
+            - "vol3d_expanding_spheres"
+            - "vol3d_barber_pole"
+            - "vol3d_beacon_lighthouse"
+            - "vol3d_gyro_rings"
+            - "vol3d_cube_wireframe"
+            - "vol3d_volumetric_fireworks"
+            - "vol3d_starfield_warp"
     fps:
       name: Frame Rate (FPS)
       required: false

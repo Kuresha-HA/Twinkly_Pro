@@ -81,6 +81,33 @@ KNOWN_PRESETS: frozenset[str] = frozenset(
         "checkered_flag",
         "scanner",
         "fine_sparkles",
+        # 8 New Music / Audio-Reactive (WLED Sound Reactive & LedFx inspired)
+        "music_gravcentric",
+        "music_energy_burst",
+        "music_scroll_flow",
+        "music_wavelength",
+        "music_pitch_spectrum",
+        "music_bpm_strobe",
+        "music_audio_halo",
+        "music_waterfall_geq",
+        # 8 New 2D Mapped (WLED 2D, Pixelblaze 2D, FastLED inspired)
+        "mapped_lissajous",
+        "mapped_dna_spiral",
+        "mapped_metaballs_2d",
+        "mapped_raindrops_2d",
+        "mapped_sun_radiation",
+        "mapped_julia_fractal",
+        "mapped_bouncing_balls",
+        "mapped_twinklefox",
+        # 8 New True 3D Volumetric (standupmaths/xmastree, Pixelblaze 3D SDF)
+        "vol3d_rotating_plane",
+        "vol3d_expanding_spheres",
+        "vol3d_barber_pole",
+        "vol3d_beacon_lighthouse",
+        "vol3d_gyro_rings",
+        "vol3d_cube_wireframe",
+        "vol3d_volumetric_fireworks",
+        "vol3d_starfield_warp",
     }
 )
 
@@ -999,6 +1026,360 @@ def generate_effect_frame(
                     255 * spark,
                 )
             )
+
+        # -----------------------------------------------------------------
+        # 8 New Music / Audio-Reactive Shaders (WLED SR & LedFx inspired)
+        # -----------------------------------------------------------------
+        elif preset == "music_gravcentric":
+            vol = 0.2 + 0.72 * (
+                0.55 * (0.5 + 0.5 * math.sin(t * 2.4 * tau))
+                + 0.45 * (0.5 + 0.5 * math.cos(t * 3.7 * tau + 0.8))
+            )
+            peak = min(0.98, vol + 0.14 * abs(math.sin(t * 1.2 * tau)))
+            d = abs(ny - 0.5) * 2.0
+            if d <= vol:
+                hue = (d * 0.55 + t * 0.35 + nx * 0.12) % 1.0
+                buf.extend(_hsv_to_rgb_bytes(hue, 0.96, 1.0 - d * 0.25, bytes_per_led))
+            elif abs(d - peak) < 0.08:
+                buf.extend(_rgb_bytes(255, 255, 255, bytes_per_led, 220))
+            else:
+                buf.extend(_rgb_bytes(6, 6, 18, bytes_per_led))
+
+        elif preset == "music_energy_burst":
+            bass = 0.25 + 0.7 * (max(0.0, math.sin(t * 2.0 * tau)) ** 2)
+            mid = 0.2 + 0.65 * (0.5 + 0.5 * math.sin(t * 3.1 * tau + 1.2))
+            high = 0.15 + 0.6 * (0.5 + 0.5 * math.cos(t * 4.5 * tau))
+            dc = abs(nx - 0.5) * 2.0
+            dv = abs(ny - 0.5) * 2.0
+            r_ch = primary_rgb[0] * max(0.0, 1.0 - dc / max(0.05, bass))
+            g_ch = secondary_rgb[1] * max(0.0, 1.0 - dv / max(0.05, mid))
+            b_ch = tertiary_rgb[2] * max(0.0, 1.0 - math.hypot(dc, dv) / max(0.08, high * 1.4))
+            buf.extend(_rgb_bytes(r_ch + g_ch * 0.35, r_ch * 0.25 + g_ch + b_ch * 0.4, b_ch + r_ch * 0.3 + g_ch * 0.25, bytes_per_led))
+
+        elif preset == "music_scroll_flow":
+            dc = math.hypot(nx - 0.5, ny - 0.5) * 2.0
+            beat_wave = math.sin((dc * 2.6 * scale - t * 2.8) * tau)
+            bass_env = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(t * 2.0 * tau - dc * 2.0))
+            v = (0.5 + 0.5 * beat_wave) * bass_env
+            if v > 0.5:
+                buf.extend(_lerp_color(secondary_rgb, primary_rgb, (v - 0.5) * 2.0, bytes_per_led))
+            else:
+                buf.extend(_lerp_color(tertiary_rgb, secondary_rgb, v * 2.0, bytes_per_led))
+
+        elif preset == "music_wavelength":
+            f_bass = math.sin((nx * 2.0 * scale - t * 2.2) * tau)
+            f_mid = math.sin((nx * 4.5 * scale + t * 3.1) * tau)
+            f_high = math.cos((nx * 7.0 * scale - t * 4.0) * tau)
+            wave_y = 0.5 + 0.22 * f_bass + 0.14 * f_mid + 0.08 * f_high
+            glow = max(0.0, 1.0 - abs(ny - wave_y) * 5.0)
+            hue = (nx * 0.8 + t * 0.45 + 0.15 * f_mid) % 1.0
+            buf.extend(_hsv_to_rgb_bytes(hue, 0.94, 0.1 + 0.9 * (glow ** 1.4), bytes_per_led))
+
+        elif preset == "music_pitch_spectrum":
+            band = nx * 6.0 * scale
+            b_idx = int(band)
+            env = 0.2 + 0.78 * (0.5 + 0.5 * math.sin((t * (1.8 + (b_idx % 4) * 0.6) + b_idx * 0.9) * tau))
+            if ny <= env:
+                hue = (band / 6.0 + t * 0.18 + ny * 0.18) % 1.0
+                buf.extend(_hsv_to_rgb_bytes(hue, 0.95, 0.45 + 0.55 * (ny / max(0.1, env)), bytes_per_led))
+            else:
+                trail = max(0.0, 1.0 - (ny - env) * 4.5) * 0.35
+                buf.extend(_hsv_to_rgb_bytes((band / 6.0 + t * 0.18) % 1.0, 0.9, trail, bytes_per_led))
+
+        elif preset == "music_bpm_strobe":
+            slot = int(t * 4.0)
+            sub = (t * 4.0) % 1.0
+            flash = max(0.0, 1.0 - sub * 5.0) ** 2
+            on_beat = (slot % 2 == 0) or (sub < 0.2 and slot % 4 == 3)
+            if on_beat and flash > 0.05:
+                c = primary_rgb if slot % 3 == 0 else (secondary_rgb if slot % 3 == 1 else (255, 255, 255))
+                buf.extend(_rgb_bytes(c[0] * flash, c[1] * flash, c[2] * flash, bytes_per_led, 180 * flash if slot % 3 == 2 else 0))
+            else:
+                buf.extend(_rgb_bytes(tertiary_rgb[0] * 0.08, tertiary_rgb[1] * 0.08, tertiary_rgb[2] * 0.12, bytes_per_led))
+
+        elif preset == "music_audio_halo":
+            dx = nx - 0.5
+            dy = ny - 0.5
+            dist = math.hypot(dx, dy) * 2.0
+            ang = (math.atan2(dy, dx) / tau) % 1.0
+            sector = int(ang * 12.0)
+            amp = 0.26 + 0.52 * (0.5 + 0.5 * math.sin((t * (2.0 + (sector % 3) * 0.7) + sector * 0.55) * tau))
+            if abs(dist - amp) < 0.11:
+                buf.extend(_hsv_to_rgb_bytes((ang + t * 0.3) % 1.0, 0.96, 1.0, bytes_per_led))
+            elif dist < 0.24 * (0.7 + 0.3 * math.sin(t * 2.0 * tau)):
+                buf.extend(_lerp_color(primary_rgb, (255, 255, 255), 0.4, bytes_per_led))
+            else:
+                fade = max(0.0, 1.0 - dist * 1.1) * 0.18
+                buf.extend(_rgb_bytes(tertiary_rgb[0] * fade, tertiary_rgb[1] * fade, tertiary_rgb[2] * fade, bytes_per_led))
+
+        elif preset == "music_waterfall_geq":
+            band = min(11, max(0, int(nx * 12.0)))
+            lvl_now = 0.15 + 0.8 * (0.5 + 0.5 * math.sin((t * (1.7 + (band % 5) * 0.45) + band * 0.65) * tau))
+            lvl_hist = 0.15 + 0.8 * (0.5 + 0.5 * math.sin(((t - ny * 0.32) * (1.7 + (band % 5) * 0.45) + band * 0.65) * tau))
+            if ny < 0.14:
+                buf.extend(_hsv_to_rgb_bytes((band / 12.0 + t * 0.12) % 1.0, 0.95, lvl_now, bytes_per_led))
+            elif abs(ny - lvl_now) < 0.055:
+                buf.extend(_rgb_bytes(255, 255, 255, bytes_per_led, 200))
+            else:
+                glow = lvl_hist * max(0.08, 1.0 - ny * 0.72)
+                buf.extend(_hsv_to_rgb_bytes((band / 12.0 + ny * 0.22 + t * 0.15) % 1.0, 0.92, glow, bytes_per_led))
+
+        # -----------------------------------------------------------------
+        # 8 New 2D Mapped Shaders (WLED 2D, Pixelblaze 2D, FastLED inspired)
+        # -----------------------------------------------------------------
+        elif preset == "mapped_lissajous":
+            best = 0.0
+            best_u = 0.0
+            for k in range(14):
+                tk = t * 1.15 - k * 0.032
+                lx = 0.5 + 0.38 * math.sin((3.0 * tk * scale + 0.5) * tau * 0.35)
+                ly = 0.5 + 0.38 * math.sin((2.0 * tk * scale) * tau * 0.35)
+                d = math.hypot(nx - lx, ny - ly)
+                w_k = max(0.0, 1.0 - d / 0.11) * (1.0 - k / 15.0)
+                if w_k > best:
+                    best = w_k
+                    best_u = k / 14.0
+            if best > 0.04:
+                buf.extend(_lerp_color(primary_rgb, secondary_rgb, best_u, bytes_per_led))
+            else:
+                buf.extend(_rgb_bytes(tertiary_rgb[0] * 0.06, tertiary_rgb[1] * 0.06, tertiary_rgb[2] * 0.12, bytes_per_led))
+
+        elif preset == "mapped_dna_spiral":
+            ang = (ny * 2.4 * scale - t * 0.9) * tau
+            sx1 = 0.5 + 0.32 * math.sin(ang)
+            sx2 = 0.5 - 0.32 * math.sin(ang)
+            g1 = max(0.0, 1.0 - abs(nx - sx1) * 7.5)
+            g2 = max(0.0, 1.0 - abs(nx - sx2) * 7.5)
+            rung_row = abs(((ny * 8.0 * scale - t * 2.5) % 1.0) - 0.5)
+            lo_x, hi_x = min(sx1, sx2), max(sx1, sx2)
+            rung = (1.0 - rung_row * 6.0) if (rung_row < 0.16 and lo_x <= nx <= hi_x) else 0.0
+            r_ch = primary_rgb[0] * g1 + secondary_rgb[0] * g2 + tertiary_rgb[0] * rung * 0.85
+            g_ch = primary_rgb[1] * g1 + secondary_rgb[1] * g2 + tertiary_rgb[1] * rung * 0.85
+            b_ch = primary_rgb[2] * g1 + secondary_rgb[2] * g2 + tertiary_rgb[2] * rung * 0.85
+            buf.extend(_rgb_bytes(r_ch, g_ch, b_ch, bytes_per_led))
+
+        elif preset == "mapped_metaballs_2d":
+            b1x = 0.5 + 0.28 * math.sin(t * 0.9 * tau)
+            b1y = 0.5 + 0.28 * math.cos(t * 1.1 * tau)
+            b2x = 0.5 + 0.3 * math.cos(t * 0.7 * tau + 1.0)
+            b2y = 0.5 + 0.25 * math.sin(t * 1.3 * tau + 0.5)
+            b3x = 0.5 + 0.22 * math.sin(t * 1.4 * tau + 2.4)
+            b3y = 0.5 + 0.3 * math.cos(t * 0.8 * tau + 2.0)
+            field = (
+                0.022 / (math.hypot(nx - b1x, ny - b1y) ** 2 + 0.015)
+                + 0.022 / (math.hypot(nx - b2x, ny - b2y) ** 2 + 0.015)
+                + 0.018 / (math.hypot(nx - b3x, ny - b3y) ** 2 + 0.015)
+            ) * max(0.5, scale * 0.8)
+            norm_f = max(0.0, min(1.0, (field - 0.85) * 0.65))
+            if norm_f > 0.15:
+                hue = (norm_f * 0.45 + t * 0.22 + (nx - ny) * 0.12) % 1.0
+                buf.extend(_hsv_to_rgb_bytes(hue, 0.92, min(1.0, norm_f * 1.25), bytes_per_led))
+            else:
+                buf.extend(_rgb_bytes(8, 6, 22, bytes_per_led))
+
+        elif preset == "mapped_raindrops_2d":
+            energy = 0.0
+            for ri in range(3):
+                lt = (t * (0.65 + ri * 0.12) + ri * 0.333) % 1.0
+                cx = 0.2 + ((ri * 37 + int(t * 0.65 + ri * 0.333) * 53) % 60) / 100.0
+                cy = 0.2 + ((ri * 29 + int(t * 0.65 + ri * 0.333) * 41) % 60) / 100.0
+                d = math.hypot(nx - cx, ny - cy)
+                ring_d = abs(d - lt * 0.55)
+                if ring_d < 0.065:
+                    energy += (1.0 - ring_d / 0.065) * (1.0 - lt)
+            e = max(0.0, min(1.0, energy))
+            buf.extend(_lerp_color((5, 14, 34), secondary_rgb if e < 0.6 else primary_rgb, e, bytes_per_led))
+
+        elif preset == "mapped_sun_radiation":
+            dx = nx - 0.5
+            dy = ny - 0.5
+            dist = math.hypot(dx, dy) * 2.0
+            ang = math.atan2(dy, dx)
+            rays = 0.5 + 0.5 * math.sin(ang * 10.0 * scale - t * 2.0 * tau + dist * 4.0)
+            core = max(0.0, 1.0 - dist * 0.85)
+            flare = max(0.0, min(1.0, core * 0.72 + rays * (1.0 - min(1.0, dist)) * 0.62))
+            if flare > 0.72:
+                buf.extend(_lerp_color((255, 190, 40), (255, 255, 220), (flare - 0.72) / 0.28, bytes_per_led))
+            elif flare > 0.32:
+                buf.extend(_lerp_color(primary_rgb, (255, 190, 40), (flare - 0.32) / 0.4, bytes_per_led))
+            else:
+                buf.extend(_lerp_color((20, 4, 2), primary_rgb, flare / 0.32, bytes_per_led))
+
+        elif preset == "mapped_julia_fractal":
+            zx = (nx - 0.5) * (2.6 / max(0.4, scale))
+            zy = (ny - 0.5) * (2.6 / max(0.4, scale))
+            cr = 0.7885 * math.cos(t * 0.45 * tau)
+            ci = 0.7885 * math.sin(t * 0.45 * tau)
+            iters = 0
+            max_iter = 10
+            while zx * zx + zy * zy < 4.0 and iters < max_iter:
+                zx, zy = zx * zx - zy * zy + cr, 2.0 * zx * zy + ci
+                iters += 1
+            if iters == max_iter:
+                buf.extend(_rgb_bytes(tertiary_rgb[0] * 0.2, tertiary_rgb[1] * 0.2, tertiary_rgb[2] * 0.35, bytes_per_led))
+            else:
+                frac = iters / float(max_iter)
+                buf.extend(_hsv_to_rgb_bytes((frac * 0.85 + t * 0.22) % 1.0, 0.94, 0.25 + 0.75 * frac, bytes_per_led))
+
+        elif preset == "mapped_bouncing_balls":
+            br, bg, bb = 6.0, 6.0, 18.0
+            for bi in range(4):
+                bx = 0.16 + bi * 0.22 + 0.05 * math.sin((t * 0.7 + bi) * tau)
+                bounce = abs(math.sin((t * (1.25 + bi * 0.22) + bi * 0.41) * math.pi))
+                by = 0.1 + 0.78 * (bounce ** 0.72)
+                d = math.hypot(nx - bx, ny - by)
+                if d < 0.12:
+                    k = (1.0 - d / 0.12) ** 1.3
+                    c = primary_rgb if bi % 3 == 0 else (secondary_rgb if bi % 3 == 1 else tertiary_rgb)
+                    br = max(br, c[0] * k + 35 * (k ** 3))
+                    bg = max(bg, c[1] * k + 35 * (k ** 3))
+                    bb = max(bb, c[2] * k + 35 * (k ** 3))
+            buf.extend(_rgb_bytes(br, bg, bb, bytes_per_led))
+
+        elif preset == "mapped_twinklefox":
+            seed = ((idx * 2654435761) & 0xFFFFFFFF) / 0xFFFFFFFF
+            spd = 0.7 + (idx % 7) * 0.18
+            wave = 0.5 + 0.5 * math.sin((t * spd + seed * 6.0) * tau)
+            tw = wave ** 2.6
+            pal_pos = (seed + ny * 0.35 + t * 0.15) % 1.0
+            if pal_pos < 0.33:
+                c = _lerp_color(primary_rgb, secondary_rgb, pal_pos * 3.0, 3)
+            elif pal_pos < 0.66:
+                c = _lerp_color(secondary_rgb, tertiary_rgb, (pal_pos - 0.33) * 3.0, 3)
+            else:
+                c = _lerp_color(tertiary_rgb, (255, 244, 214), (pal_pos - 0.66) * 3.0, 3)
+            buf.extend(_rgb_bytes(c[0] * tw + 6, c[1] * tw + 5, c[2] * tw + 12, bytes_per_led, 180 * tw if pal_pos > 0.75 else 0))
+
+        # -----------------------------------------------------------------
+        # 8 New True 3D Volumetric Shaders (depend genuinely on nz!)
+        # -----------------------------------------------------------------
+        elif preset == "vol3d_rotating_plane":
+            dx, dy, dz = nx - 0.5, ny - 0.5, nz - 0.5
+            ang_y = t * 0.85 * tau
+            ang_x = math.sin(t * 0.45 * tau) * 0.9
+            n_x = math.cos(ang_y) * math.cos(ang_x)
+            n_y = math.sin(ang_x)
+            n_z = math.sin(ang_y) * math.cos(ang_x)
+            signed_d = dx * n_x + dy * n_y + dz * n_z
+            if abs(signed_d) < 0.085 / max(0.5, scale * 0.7):
+                buf.extend(_rgb_bytes(255, 250, 235, bytes_per_led, 220))
+            elif signed_d > 0:
+                fade = max(0.22, 1.0 - signed_d * 1.4)
+                buf.extend(_rgb_bytes(primary_rgb[0] * fade, primary_rgb[1] * fade, primary_rgb[2] * fade, bytes_per_led))
+            else:
+                fade = max(0.22, 1.0 + signed_d * 1.4)
+                buf.extend(_rgb_bytes(secondary_rgb[0] * fade, secondary_rgb[1] * fade, secondary_rgb[2] * fade, bytes_per_led))
+
+        elif preset == "vol3d_expanding_spheres":
+            d3 = math.sqrt((nx - 0.5) ** 2 + (ny - 0.5) ** 2 + (nz - 0.5) ** 2) * 2.0
+            wave = 0.5 + 0.5 * math.sin((d3 * 3.0 * scale - t * 2.0) * tau)
+            hue = (d3 * 0.45 + t * 0.25) % 1.0
+            buf.extend(_hsv_to_rgb_bytes(hue, 0.94, 0.1 + 0.9 * (wave ** 2.2), bytes_per_led))
+
+        elif preset == "vol3d_barber_pole":
+            dx = nx - 0.5
+            dz = nz - 0.5
+            az = math.atan2(dz, dx) / tau
+            stripe = (az * 2.0 + ny * 1.8 * scale - t * 1.1) % 1.0
+            if stripe < 0.34:
+                buf.extend(_rgb_bytes(*primary_rgb, bytes_per_led))
+            elif stripe < 0.66:
+                buf.extend(_rgb_bytes(250, 245, 240, bytes_per_led, 180))
+            else:
+                buf.extend(_rgb_bytes(*secondary_rgb, bytes_per_led))
+
+        elif preset == "vol3d_beacon_lighthouse":
+            dx = nx - 0.5
+            dz = nz - 0.5
+            az = math.atan2(dz, dx)
+            beam_ang = t * 1.2 * tau
+            diff1 = abs(math.atan2(math.sin(az - beam_ang), math.cos(az - beam_ang)))
+            diff2 = abs(math.atan2(math.sin(az - (beam_ang + math.pi)), math.cos(az - (beam_ang + math.pi))))
+            b1 = max(0.0, 1.0 - diff1 / 0.55) ** 2
+            b2 = max(0.0, 1.0 - diff2 / 0.55) ** 2
+            r_ch = primary_rgb[0] * b1 + secondary_rgb[0] * b2 + 8
+            g_ch = primary_rgb[1] * b1 + secondary_rgb[1] * b2 + 8
+            b_ch = primary_rgb[2] * b1 + secondary_rgb[2] * b2 + 20
+            buf.extend(_rgb_bytes(r_ch, g_ch, b_ch, bytes_per_led))
+
+        elif preset == "vol3d_gyro_rings":
+            dx, dy, dz = nx - 0.5, ny - 0.5, nz - 0.5
+            a1, a2, a3 = t * 0.9 * tau, t * 1.25 * tau, t * 0.65 * tau
+            # Ring 1 (XY rotated around Y)
+            y1 = dy * math.cos(a1) - dz * math.sin(a1)
+            z1 = dy * math.sin(a1) + dz * math.cos(a1)
+            g1 = max(0.0, 1.0 - math.hypot(math.hypot(dx, y1) - 0.36, z1) * 9.0)
+            # Ring 2 (YZ rotated around X)
+            x2 = dx * math.cos(a2) - dz * math.sin(a2)
+            z2 = dx * math.sin(a2) + dz * math.cos(a2)
+            g2 = max(0.0, 1.0 - math.hypot(math.hypot(dy, z2) - 0.32, x2) * 9.0)
+            # Ring 3 (XZ tilted)
+            x3 = dx * math.cos(a3) - dy * math.sin(a3)
+            y3 = dx * math.sin(a3) + dy * math.cos(a3)
+            g3 = max(0.0, 1.0 - math.hypot(math.hypot(x3, dz) - 0.28, y3) * 9.0)
+            r_ch = primary_rgb[0] * g1 + secondary_rgb[0] * g2 + tertiary_rgb[0] * g3
+            g_ch = primary_rgb[1] * g1 + secondary_rgb[1] * g2 + tertiary_rgb[1] * g3
+            b_ch = primary_rgb[2] * g1 + secondary_rgb[2] * g2 + tertiary_rgb[2] * g3
+            buf.extend(_rgb_bytes(r_ch + 6, g_ch + 6, b_ch + 16, bytes_per_led))
+
+        elif preset == "vol3d_cube_wireframe":
+            dx, dy, dz = nx - 0.5, ny - 0.5, nz - 0.5
+            ay, ax = t * 0.55 * tau, t * 0.35 * tau
+            rx = dx * math.cos(ay) - dz * math.sin(ay)
+            rz0 = dx * math.sin(ay) + dz * math.cos(ay)
+            ry = dy * math.cos(ax) - rz0 * math.sin(ax)
+            rz = dy * math.sin(ax) + rz0 * math.cos(ax)
+            edge = (
+                (1 if abs(rx) < 0.055 else 0)
+                + (1 if abs(ry) < 0.055 else 0)
+                + (1 if abs(rz) < 0.055 else 0)
+            )
+            if edge >= 2:
+                buf.extend(_rgb_bytes(255, 255, 255, bytes_per_led, 220))
+            else:
+                oct_idx = (1 if rx >= 0 else 0) + (2 if ry >= 0 else 0) + (4 if rz >= 0 else 0)
+                buf.extend(_hsv_to_rgb_bytes((oct_idx / 8.0 + t * 0.2) % 1.0, 0.9, 0.72, bytes_per_led))
+
+        elif preset == "vol3d_volumetric_fireworks":
+            br, bg, bb = 6.0, 6.0, 18.0
+            for bi in range(3):
+                lt = (t * 0.75 + bi * 0.333) % 1.0
+                cx = 0.25 + bi * 0.25
+                cy = 0.35 + 0.3 * math.sin(bi * 2.1 + 0.5)
+                cz = 0.25 + ((bi * 0.3) % 0.5)
+                if lt < 0.2:
+                    d_launch = math.sqrt((nx - cx) ** 2 + (ny - (lt / 0.2) * cy) ** 2 + (nz - cz) ** 2)
+                    if d_launch < 0.09:
+                        br = bg = bb = 255.0
+                else:
+                    prog = (lt - 0.2) / 0.8
+                    rad = prog * 0.48
+                    d3 = math.sqrt((nx - cx) ** 2 + (ny - (cy - prog * 0.14)) ** 2 + (nz - cz) ** 2)
+                    shell = abs(d3 - rad)
+                    if shell < 0.075:
+                        fade = (1.0 - prog) * (1.0 - shell / 0.075)
+                        hue = (bi * 0.31 + t * 0.25) % 1.0
+                        r_f, g_f, b_f = colorsys.hsv_to_rgb(hue, 0.95, fade)
+                        br = max(br, r_f * 255.0)
+                        bg = max(bg, g_f * 255.0)
+                        bb = max(bb, b_f * 255.0)
+            buf.extend(_rgb_bytes(br, bg, bb, bytes_per_led))
+
+        elif preset == "vol3d_starfield_warp":
+            dx = nx - 0.5
+            dy = ny - 0.5
+            r2 = math.hypot(dx, dy)
+            ang = math.atan2(dy, dx) / tau
+            sector = int((ang % 1.0) * 16.0)
+            z_flow = (nz + t * (1.4 + (sector % 4) * 0.3)) % 1.0
+            streak = math.sin((r2 * 4.0 * scale - t * 2.6 + sector * 0.7) * tau)
+            if streak > 0.78 and z_flow > 0.35:
+                k = ((streak - 0.78) / 0.22) * z_flow
+                c = secondary_rgb if sector % 2 == 0 else primary_rgb
+                buf.extend(_rgb_bytes(c[0] * k + 80 * (k ** 2), c[1] * k + 80 * (k ** 2), c[2] * k + 110 * (k ** 2), bytes_per_led, 200 * k))
+            else:
+                glow = z_flow * 0.08
+                buf.extend(_rgb_bytes(tertiary_rgb[0] * glow + 4, tertiary_rgb[1] * glow + 6, tertiary_rgb[2] * glow + 18, bytes_per_led))
 
         else:
             hue = (ny + t) % 1.0

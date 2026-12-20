@@ -1,5 +1,5 @@
 /**
- * Twinkly Studio Pro v0.9.2 — Unified Preview Renderer
+ * Twinkly Studio Pro v0.10.0 — Unified Preview Renderer
  * Handles both Square HD Previews and Real-Time Garland LED Projections:
  *   - Pure-JS animated GIF87a/89a decoding (works on HTTP LAN & HTTPS)
  *   - Shadow-DOM-mounted <video> sampler (no crossOrigin stall on same-origin /api/ URLs)
@@ -12,8 +12,8 @@ import {
   computeEffectColor,
   mapNormalizedCoords,
   renderSquarePreview,
-} from "./effects_engine.js?v=0.9.2";
-import { decodeGifFrames, sampleDecodedGif } from "./gif_decoder.js?v=0.9.2";
+} from "./effects_engine.js?v=0.10.0";
+import { decodeGifFrames, sampleDecodedGif } from "./gif_decoder.js?v=0.10.0";
 
 const SAMPLER_SIZE = 64;
 const MAX_CACHE_ENTRIES = 16;

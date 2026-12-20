@@ -12,6 +12,7 @@ import {
   projectGarlandGeometry,
   sampleMediaPixel,
 } from "../custom_components/twinkly_pro/frontend/preview_renderer.js";
+import { computeEffectColor } from "../custom_components/twinkly_pro/frontend/effects_engine.js";
 
 /**
  * Simple LSB-first LZW encoder for 4-color GIFs (minCodeSize = 2, clear=4, eoi=5).
@@ -214,5 +215,35 @@ assert.ok(minPx >= 21.9 && maxPx <= 278.1, `Curtain X bounds out of padding: ${m
 assert.ok(minPy >= 21.9 && maxPy <= 278.1, `Curtain Y bounds out of padding: ${minPy}..${maxPy}`);
 const ratio = (maxPx - minPx) / (maxPy - minPy);
 assert.ok(Math.abs(ratio - 1.6) < 0.05, `Expected aspect ratio ~1.6, got ${ratio}`);
+
+// -----------------------------------------------------------------------------
+// Test 4: All 24 new Music / Mapped 2D / Volumetric 3D shaders in effects_engine.js
+// -----------------------------------------------------------------------------
+const NEW_PRESETS = [
+  "music_gravcentric", "music_energy_burst", "music_scroll_flow", "music_wavelength",
+  "music_pitch_spectrum", "music_bpm_strobe", "music_audio_halo", "music_waterfall_geq",
+  "mapped_lissajous", "mapped_dna_spiral", "mapped_metaballs_2d", "mapped_raindrops_2d",
+  "mapped_sun_radiation", "mapped_julia_fractal", "mapped_bouncing_balls", "mapped_twinklefox",
+  "vol3d_rotating_plane", "vol3d_expanding_spheres", "vol3d_barber_pole", "vol3d_beacon_lighthouse",
+  "vol3d_gyro_rings", "vol3d_cube_wireframe", "vol3d_volumetric_fireworks", "vol3d_starfield_warp",
+];
+for (const preset of NEW_PRESETS) {
+  const rgb = computeEffectColor(preset, 7, 0.72, 0.52, 0.15, true, 0.25, {
+    speed: 1.0, scale: 1.0, primary_color: "#ff007f", secondary_color: "#00e5ff", tertiary_color: "#7c00ff",
+  });
+  assert.equal(rgb.length, 3, `${preset} must return [r, g, b]`);
+  for (const ch of rgb) {
+    assert.ok(Number.isFinite(ch) && ch >= 0 && ch <= 255, `${preset} channel out of bounds: ${ch}`);
+  }
+  if (preset.startsWith("vol3d_")) {
+    let varied = false;
+    for (const ph of [0.05, 0.22, 0.41, 0.63, 0.81]) {
+      const a = computeEffectColor(preset, 0, 0.72, 0.52, 0.12, true, ph, {});
+      const b = computeEffectColor(preset, 0, 0.72, 0.52, 0.55, true, ph, {});
+      if (a[0] !== b[0] || a[1] !== b[1] || a[2] !== b[2]) { varied = true; break; }
+    }
+    assert.ok(varied, `JS 3D shader ${preset} must depend on nz`);
+  }
+}
 
 console.log("FRONTEND_RENDERER_TESTS_OK: all assertions passed");

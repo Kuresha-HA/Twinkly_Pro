@@ -1,5 +1,5 @@
 /**
- * Twinkly Studio Pro v0.9.2 — Embedded Custom Web Panel for Home Assistant
+ * Twinkly Studio Pro v0.10.0 — Embedded Custom Web Panel for Home Assistant
  * Full mobile-app parity: Controls, Music Moods/Drivers, Hardware Timer, Live Real Cloud Gallery
  * (5-column clean grid), Cloud Binary Compiler (/v3/effects/build/inline), GIF/Video Import,
  * 3-Mode Mapping, Disk Cache & Scenes.
@@ -9,8 +9,8 @@ import {
   FIT_MODE_LABELS,
   FIT_MODE_SHORT,
   renderTileFrame,
-} from "./effects_engine.js?v=0.9.2";
-import { TwinklyPreviewRenderer } from "./preview_renderer.js?v=0.9.2";
+} from "./effects_engine.js?v=0.10.0";
+import { TwinklyPreviewRenderer } from "./preview_renderer.js?v=0.10.0";
 
 const _SEC_PER_MIN = 60;
 const _MIN_PER_DAY = 1440;
@@ -40,7 +40,7 @@ class TwinklyProPanel extends HTMLElement {
     this._statusMsg = "";
     this._statusType = "info";
 
-    this._version = "0.9.2";
+    this._version = "0.10.0";
     this._devices = [];
     this._presets = {};
     this._musicPresets = [];
@@ -260,7 +260,7 @@ class TwinklyProPanel extends HTMLElement {
     this._updateStatus("Загрузка Twinkly Studio...", "info");
     try {
       const res = await this._hass.callWS({ type: "twinkly_pro/get_state" });
-      this._version = res.version || "0.9.2";
+      this._version = res.version || "0.10.0";
       this._devices = res.devices || [];
       this._presets = res.presets || {};
       this._musicPresets = res.music_presets || [];
