@@ -429,3 +429,16 @@ def test_vol3d_shaders_depend_on_z_axis() -> None:
                 diff_found = True
                 break
         assert diff_found, f"3D shader '{preset}' did not vary along the Z axis"
+
+
+def test_ext_rank_prefers_hd_video_and_inspect_gif_dimensions() -> None:
+    """HD video (.mp4/.webm) must outrank .gif and static images; GIF header dimensions parsed accurately."""
+    import struct
+    from custom_components.twinkly_pro import _EXT_RANK, _inspect_gif_dimensions
+
+    assert _EXT_RANK[".mp4"] > _EXT_RANK[".webp"] > _EXT_RANK[".gif"] > _EXT_RANK[".jpg"]
+    assert _EXT_RANK[".webm"] == _EXT_RANK[".mp4"]
+    fake_gif = b"GIF89a" + struct.pack("<HH", 128, 96) + b"\x91\x00\x00"
+    assert _inspect_gif_dimensions(fake_gif) == "128x96"
+    assert _inspect_gif_dimensions(b"\x89PNG\r\n\x1a\n") == ""
+

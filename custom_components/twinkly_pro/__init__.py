@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 import re
 import shutil
+import struct
 from typing import TYPE_CHECKING, Any
 import uuid
 
@@ -52,6 +53,8 @@ from .twinkly_client import (
     TwinklyMovieCache,
     compile_2d_grid_movie,
     compute_layout_hash,
+    encode_rgb_frames_to_gif,
+    make_virtual_2d_square_coords,
     normalize_fit_mode,
     resolve_safe_media_path,
     validate_effect_params,
@@ -313,14 +316,55 @@ def _build_merged_tags(domain_data: dict[str, Any]) -> list[dict[str, str]]:
 
 
 _EXT_RANK: dict[str, int] = {
-    ".gif": 4,
+    ".mp4": 5,
+    ".webm": 5,
     ".webp": 4,
-    ".mp4": 3,
-    ".webm": 3,
+    ".gif": 3,
     ".png": 1,
     ".jpg": 1,
     ".jpeg": 1,
 }
+
+
+def _inspect_gif_dimensions(data: bytes) -> str:
+    """Return 'WxH' dimension string from a GIF87a/89a header, or '' if not a valid GIF."""
+    if len(data) >= 10 and data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        if w > 0 and h > 0:
+            return f"{w}x{h}"
+    return ""
+
+
+def _decode_local_image_to_grid(
+    file_path: Path, grid_size: int = 32, max_frames: int = 120
+) -> tuple[list[list[list[tuple[int, int, int]]]], int] | None:
+    """Decode a cached GIF/WebP/PNG/JPG into a 2D RGB grid sequence using Pillow (if installed)."""
+    try:
+        from PIL import Image, ImageSequence  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        with Image.open(file_path) as im:
+            frames: list[list[list[tuple[int, int, int]]]] = []
+            delays: list[int] = []
+            for idx, frame in enumerate(ImageSequence.Iterator(im)):
+                if idx >= max_frames:
+                    break
+                delays.append(max(20, int(frame.info.get("duration", 66) or 66)))
+                rgb = frame.convert("RGB").resize((grid_size, grid_size), Image.Resampling.BILINEAR)
+                px = list(rgb.getdata())
+                grid: list[list[tuple[int, int, int]]] = []
+                for y in range(grid_size):
+                    row = px[y * grid_size : (y + 1) * grid_size]
+                    grid.append([(int(r), int(g), int(b)) for r, g, b in row])
+                frames.append(grid)
+            if not frames:
+                return None
+            avg_ms = sum(delays) / len(delays)
+            fps = max(MIN_FPS, min(MAX_FPS, round(1000.0 / max(16.0, avg_ms))))
+            return frames, fps
+    except Exception:
+        return None
 
 
 def _preview_url_ext(url: str) -> str:
@@ -429,15 +473,34 @@ async def _async_cache_cloud_previews(
     sem = asyncio.Semaphore(12)
     cached_count = 0
     failed_reasons: dict[str, int] = {}
+    gif_res_counts: dict[str, int] = {}
+    compiled_failed_sample: list[dict[str, str]] = []
     summary: dict[str, Any] = {
         "cached_gif": 0,
         "cached_video": 0,
         "cached_static": 0,
+        "upgraded_to_video": 0,
         "upgraded_from_static": 0,
+        "compiled_previews": 0,
+        "compiled_failed": 0,
+        "compiled_failed_sample": compiled_failed_sample,
         "download_failed": 0,
         "failed_reasons": failed_reasons,
+        "gif_resolution_histogram": {},
     }
     allowed_exts = tuple(_EXT_RANK.keys())
+
+    def _record_gif_res(data: bytes) -> None:
+        dim = _inspect_gif_dimensions(data)
+        if dim:
+            gif_res_counts[dim] = gif_res_counts.get(dim, 0) + 1
+
+    def _read_gif_dim_from_path(p: Path) -> str:
+        try:
+            with p.open("rb") as fh:
+                return _inspect_gif_dimensions(fh.read(12))
+        except OSError:
+            return ""
 
     def _find_best_existing(safe_id: str) -> tuple[str | None, list[Path]]:
         found_paths: list[Path] = []
@@ -461,13 +524,16 @@ async def _async_cache_cloud_previews(
         if ext in (".mp4", ".webm"):
             eff["video_url"] = local_url
             eff["preview_url"] = ""
+            eff["is_static_preview"] = False
             summary["cached_video"] += 1
         else:
             eff["preview_url"] = local_url
             eff["video_url"] = ""
             if ext in (".gif", ".webp"):
+                eff["is_static_preview"] = False
                 summary["cached_gif"] += 1
             else:
+                eff["is_static_preview"] = True
                 summary["cached_static"] += 1
 
     def _write_and_cleanup(safe_id: str, ext: str, data: bytes, old_paths: list[Path]) -> None:
@@ -488,26 +554,30 @@ async def _async_cache_cloud_previews(
             r"[^a-zA-Z0-9_-]", "", str(eff.get("cloud_uuid") or eff.get("id") or "")
         )[:64]
         if not safe_id:
+            eff.pop("preview_candidates", None)
             return
 
-        # Collect candidate remote URLs (ignore already-local /twinkly_pro_media/ paths)
+        # Collect candidate remote URLs (ignore already-local media paths)
         remote_cands: list[tuple[int, str]] = []
-        for raw_u in (
-            eff.get("preview_url"),
+        raw_pool: list[Any] = [
+            *(eff.get("preview_candidates") or ()),
             eff.get("video_url"),
+            eff.get("preview_url"),
             eff.get("remote_preview_url"),
-        ):
+        ]
+        for raw_u in raw_pool:
             u = str(raw_u or "").strip()
             if not u or u.startswith((f"{_MEDIA_API_PREFIX}/", f"{_LEGACY_MEDIA_STATIC_PATH}/")):
                 continue
             if not u.startswith(("http://", "https://")):
                 continue
             u_ext = _preview_url_ext(u)
-            rk = _EXT_RANK.get(u_ext, 2)  # extensionless gets rank 2 so we download & sniff magic bytes
+            # Extensionless contentUrl gets rank 2 so it is tried BEFORE static .jpg (rank 1)
+            rk = _EXT_RANK.get(u_ext, 2)
             if all(existing_u != u for _, existing_u in remote_cands):
                 remote_cands.append((rk, u))
 
-        # Prefer highest rank: .gif/.webp (4) > .mp4/.webm (3) > unknown (2) > .png/.jpg (1)
+        # Stable sort descending: .mp4/.webm (5) > .webp (4) > .gif (3) > unknown (2) > .png/.jpg (1)
         remote_cands.sort(key=lambda pair: -pair[0])
         best_remote_rank = remote_cands[0][0] if remote_cands else 0
         best_remote_url = remote_cands[0][1] if remote_cands else ""
@@ -521,16 +591,30 @@ async def _async_cache_cloud_previews(
             # Reuse cached file if it is already at least as good as the best remote URL
             if existing_ext and existing_rank >= best_remote_rank:
                 _apply_local(eff, safe_id, existing_ext)
+                if existing_ext == ".gif":
+                    dim = await hass.async_add_executor_job(
+                        _read_gif_dim_from_path, preview_dir / f"{safe_id}{existing_ext}"
+                    )
+                    if dim:
+                        gif_res_counts[dim] = gif_res_counts.get(dim, 0) + 1
                 cached_count += 1
+                eff.pop("preview_candidates", None)
                 return
 
             if not best_remote_url:
                 if existing_ext:
                     _apply_local(eff, safe_id, existing_ext)
+                    if existing_ext == ".gif":
+                        dim = await hass.async_add_executor_job(
+                            _read_gif_dim_from_path, preview_dir / f"{safe_id}{existing_ext}"
+                        )
+                        if dim:
+                            gif_res_counts[dim] = gif_res_counts.get(dim, 0) + 1
                     cached_count += 1
                 else:
                     eff["preview_url"] = ""
                     eff["video_url"] = ""
+                eff.pop("preview_candidates", None)
                 return
 
             # Try downloading candidates in descending quality order
@@ -549,12 +633,16 @@ async def _async_cache_cloud_previews(
                     _apply_local(eff, safe_id, existing_ext)
                     cached_count += 1
                 else:
-                    # Clear unreachable remote URLs so panel renders live procedural <canvas>
+                    # Clear unreachable remote URLs so panel shows honest cloud placeholder
                     eff["preview_url"] = ""
                     eff["video_url"] = ""
+                eff.pop("preview_candidates", None)
                 return
 
-            if existing_ext and existing_rank == 1 and _EXT_RANK.get(ext, 0) >= 3:
+            new_rank = _EXT_RANK.get(ext, 0)
+            if existing_ext in (".gif", ".webp") and ext in (".mp4", ".webm"):
+                summary["upgraded_to_video"] += 1
+            elif existing_ext and existing_rank == 1 and new_rank >= 3:
                 summary["upgraded_from_static"] += 1
             try:
                 await hass.async_add_executor_job(
@@ -565,13 +653,136 @@ async def _async_cache_cloud_previews(
                 if existing_ext:
                     _apply_local(eff, safe_id, existing_ext)
                     cached_count += 1
+                eff.pop("preview_candidates", None)
                 return
 
+            if ext == ".gif":
+                _record_gif_res(data)
             _apply_local(eff, safe_id, ext)
             cached_count += 1
+            eff.pop("preview_candidates", None)
 
     await asyncio.gather(*(_process_one(eff) for eff in cloud_effects[:600]))
+
+    # Synthesize missing/static animated previews via Twinkly Cloud compile API (custom first, max 30)
+    await _async_synthesize_missing_cloud_previews(
+        hass, cloud, cloud_effects, preview_dir, summary, gif_res_counts
+    )
+
+    # Sort top 15 GIF resolution buckets
+    top_res = sorted(gif_res_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:15]
+    summary["gif_resolution_histogram"] = {k: v for k, v in top_res}
     return cached_count, summary
+
+
+async def _async_synthesize_missing_cloud_previews(
+    hass: HomeAssistant,
+    cloud: TwinklyCloudClient,
+    cloud_effects: list[dict[str, Any]],
+    preview_dir: Path,
+    summary: dict[str, Any],
+    gif_res_counts: dict[str, int],
+) -> None:
+    """Compile animated GIF previews for cloud effects still missing animated local media."""
+    candidates: list[dict[str, Any]] = []
+    for eff in cloud_effects:
+        if not isinstance(eff, dict):
+            continue
+        if not str(eff.get("cloud_uuid") or "").strip():
+            continue
+        v_url = str(eff.get("video_url") or "")
+        p_url = str(eff.get("preview_url") or "")
+        has_animated = bool(v_url) or _preview_url_ext(p_url) in (".gif", ".webp")
+        if not has_animated:
+            candidates.append(eff)
+
+    if not candidates or not cloud.token:
+        return
+
+    # Prioritize user's custom cloud effects first
+    candidates.sort(key=lambda e: (0 if e.get("is_user_custom") else 1))
+    batch = candidates[:30]
+    virtual_coords = make_virtual_2d_square_coords(32)
+    sem = asyncio.Semaphore(4)
+    auth_aborted = False
+    failed_sample: list[dict[str, str]] = summary["compiled_failed_sample"]
+
+    def _write_gif_cleanup(safe_id: str, gif_data: bytes) -> None:
+        out_path = preview_dir / f"{safe_id}.gif"
+        out_path.write_bytes(gif_data)
+        for old_ext in (".png", ".jpg", ".jpeg", ".webp"):
+            old_p = preview_dir / f"{safe_id}{old_ext}"
+            if old_p.exists():
+                try:
+                    old_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    async def _synth_one(eff: dict[str, Any]) -> None:
+        nonlocal auth_aborted
+        if auth_aborted:
+            return
+        source_uuid = str(eff.get("cloud_uuid") or "").strip()
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", source_uuid)[:64]
+        if not safe_id:
+            return
+        async with sem:
+            if auth_aborted:
+                return
+            try:
+                raw_bytes, frames_count, out_fps, _ = await cloud.compile_cloud_effect(
+                    source_uuid=source_uuid,
+                    coordinates=virtual_coords,
+                    led_profile="RGB",
+                    fps=15,
+                    fit_mode="cover",
+                    layout_source="2d",
+                    cloud_type=str(eff.get("cloud_type") or "MEDIA").upper(),
+                    capacity=90,
+                    timeout_seconds=25.0,
+                )
+            except TwinklyCloudAuthError as err:
+                auth_aborted = True
+                summary["compiled_failed"] += 1
+                if len(failed_sample) < 10:
+                    failed_sample.append({"name": str(eff.get("name") or "")[:32], "reason": str(err)[:120]})
+                return
+            except Exception as err:
+                summary["compiled_failed"] += 1
+                if len(failed_sample) < 10:
+                    failed_sample.append({"name": str(eff.get("name") or "")[:32], "reason": str(err)[:120]})
+                return
+
+            if frames_count < 1 or len(raw_bytes) < 32 * 32 * 3:
+                summary["compiled_failed"] += 1
+                if len(failed_sample) < 10:
+                    failed_sample.append({"name": str(eff.get("name") or "")[:32], "reason": "empty_frames"})
+                return
+
+            try:
+                gif_data = await hass.async_add_executor_job(
+                    encode_rgb_frames_to_gif, raw_bytes, 32, 32, frames_count, out_fps, 96
+                )
+                await hass.async_add_executor_job(_write_gif_cleanup, safe_id, gif_data)
+            except Exception as err:
+                summary["compiled_failed"] += 1
+                if len(failed_sample) < 10:
+                    failed_sample.append({"name": str(eff.get("name") or "")[:32], "reason": str(err)[:120]})
+                return
+
+            had_static = _preview_url_ext(str(eff.get("preview_url") or "")) in (".png", ".jpg", ".jpeg")
+            if had_static and summary.get("cached_static", 0) > 0:
+                summary["cached_static"] -= 1
+            eff["preview_url"] = f"{_MEDIA_API_PREFIX}/cloud_previews_v2/{safe_id}.gif"
+            eff["video_url"] = ""
+            eff["is_static_preview"] = bool(frames_count <= 1)
+            dim = _inspect_gif_dimensions(gif_data)
+            if dim:
+                gif_res_counts[dim] = gif_res_counts.get(dim, 0) + 1
+            summary["compiled_previews"] += 1
+            summary["cached_gif"] += 1
+
+    await asyncio.gather(*(_synth_one(eff) for eff in batch))
 
 
 async def _async_get_or_compile_cloud_movie(
@@ -640,6 +851,35 @@ async def _async_get_or_compile_cloud_movie(
         raise RuntimeError(
             "Срок действия токена Twinkly Cloud истёк. Войдите снова через ☁️ Облако."
         ) from auth_err
+    except Exception as orig_err:
+        # Fallback for retired v2-only MEDIA effects: compile locally from cached preview image/GIF if Pillow is available
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", source_uuid)[:64]
+        preview_dir = Path(hass.config.path(".storage", "twinkly_pro_media", "cloud_previews_v2"))
+        fallback_compiled: tuple[bytes, int, int, str] | None = None
+        for ext in (".gif", ".webp", ".png", ".jpg", ".jpeg"):
+            cand_path = preview_dir / f"{safe_id}{ext}"
+            if cand_path.is_file():
+                decoded = await hass.async_add_executor_job(
+                    _decode_local_image_to_grid, cand_path, 32, 120
+                )
+                if decoded is not None:
+                    grid_frames, grid_fps = decoded
+                    raw_fb, fc_fb, _ = await hass.async_add_executor_job(
+                        lambda gf=grid_frames, gfps=grid_fps: compile_2d_grid_movie(
+                            gf,
+                            coordinates=layout.coordinates,
+                            fps=gfps,
+                            bytes_per_led=bpl,
+                            fit_mode=clean_fit,
+                            color_profile=profile,
+                        )
+                    )
+                    fallback_compiled = (raw_fb, fc_fb, grid_fps, f"fb_{safe_id[:16]}")
+                    break
+        if fallback_compiled is None:
+            raise orig_err
+        raw_bytes, frames_count, out_fps, compiled_id = fallback_compiled
+        _LOGGER.info("Compiled cloud effect %s locally from cached preview after cloud error: %s", eff_id, orig_err)
     uid = compiled_id or str(uuid.uuid4())
     if movie_cache is not None and cache_key:
         await hass.async_add_executor_job(

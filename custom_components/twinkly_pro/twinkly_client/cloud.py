@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import gzip
 import json
 import logging
+import struct
 import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -20,6 +21,7 @@ from .discovery import (
     async_discover_twinkly_devices,
     async_probe_discovered_host,
 )
+from .models import LedCoordinate
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1281,60 +1283,160 @@ def _find_ci_key(d: dict[str, Any], target: str) -> Any:
     return None
 
 
-def _extract_preview_urls_with_profile(item: dict[str, Any]) -> tuple[str, str, str]:
-    """Extract (preview_url, video_url, source_profile) strictly preferring RGB/RGBW/default over AWW/MONO."""
+_NON_RGB_PROFILE_KEYS: frozenset[str] = frozenset(
+    {"aww", "w", "mono", "white", "warmwhite", "warm_white"}
+)
+_PREVIEW_VIDEO_KEYS: tuple[str, ...] = (
+    "mp4",
+    "webm",
+    "video",
+    "hd",
+    "animated",
+)
+_PREVIEW_LEAF_KEYS: tuple[str, ...] = (
+    "mp4",
+    "webm",
+    "video",
+    "hd",
+    "animated",
+    "webp",
+    "gif",
+    "url",
+    "src",
+    "uri",
+    "default",
+    "static",
+)
+
+
+def _summarize_previews_shape(node: Any, depth: int = 0) -> Any:
+    """Return a safe structural summary of `previews` (key names -> extensions, never raw URLs)."""
+    if isinstance(node, str):
+        s = node.strip()
+        if not s:
+            return ""
+        return _url_ext(s) or "<noext>"
+    if isinstance(node, dict) and depth < 4:
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(node.items()):
+            if idx >= 12:
+                break
+            out[str(k)] = _summarize_previews_shape(v, depth + 1)
+        return out
+    if isinstance(node, list):
+        return f"<list:{len(node)}>"
+    return ""
+
+
+def _extract_all_preview_candidates(item: dict[str, Any]) -> tuple[str, str, str, list[str]]:
+    """Extract (preview_url, video_url, source_profile, all_candidates).
+
+    Prioritizes full-color 2D/3D RGB/RGBW HD video (.mp4/.webm) over .webp/.gif and static
+    images, skips AWW/W/MONO during primary collection, recursively inspects nested
+    `previews["default"]` dicts, and appends `contentUrl` / `content.url` as a backup
+    candidate (even extensionless for MEDIA effects so magic-byte sniffing can detect media).
+    """
     candidates_video: list[str] = []
     candidates_image: list[str] = []
+    backup_content_urls: list[str] = []
     used_aww = False
 
-    def _collect(url_raw: Any, prefer_animated: bool = False) -> None:
+    def _collect(url_raw: Any, prefer_video: bool = False, prefer_animated: bool = False) -> None:
         u = _safe_url(url_raw)
         if not u:
             return
         ext = _url_ext(u)
-        if _is_video_url(u):
-            if prefer_animated:
+        if prefer_video or _is_video_url(u):
+            if ext in (".gif", ".webp", ".png", ".jpg", ".jpeg") and not prefer_video:
+                pass
+            elif _is_video_url(u) or (prefer_video and ext == ""):
                 if u in candidates_video:
-                    candidates_video.remove(u)
-                candidates_video.insert(0, u)
-            elif u not in candidates_video:
-                candidates_video.append(u)
-        else:
-            is_anim_img = prefer_animated or ext in (".gif", ".webp")
-            if u in candidates_image:
-                if is_anim_img and candidates_image[0] != u:
-                    candidates_image.remove(u)
-                    candidates_image.insert(0, u)
+                    if prefer_video or prefer_animated:
+                        candidates_video.remove(u)
+                        candidates_video.insert(0, u)
+                elif prefer_video and ext in (".mp4", ".webm"):
+                    insert_pos = 0
+                    while insert_pos < len(candidates_video) and _url_ext(candidates_video[insert_pos]) in (".mp4", ".webm"):
+                        insert_pos += 1
+                    candidates_video.insert(insert_pos, u)
+                else:
+                    candidates_video.append(u)
                 return
-            if is_anim_img:
-                insert_pos = 0
-                while insert_pos < len(candidates_image) and _url_ext(candidates_image[insert_pos]) in (".gif", ".webp"):
-                    insert_pos += 1
-                candidates_image.insert(insert_pos, u)
-            else:
-                candidates_image.append(u)
+        is_anim_img = prefer_animated or ext in (".gif", ".webp")
+        if u in candidates_image:
+            if is_anim_img and _url_ext(candidates_image[0]) not in (".gif", ".webp"):
+                candidates_image.remove(u)
+                candidates_image.insert(0, u)
+            return
+        if is_anim_img:
+            insert_pos = 0
+            while insert_pos < len(candidates_image) and _url_ext(candidates_image[insert_pos]) in (".gif", ".webp"):
+                insert_pos += 1
+            candidates_image.insert(insert_pos, u)
+        else:
+            candidates_image.append(u)
 
     def _collect_from_leaf(node: Any) -> None:
         """Collect URLs from a string or leaf dict (never descends into non-RGB profiles)."""
         if isinstance(node, str):
             _collect(node)
         elif isinstance(node, dict):
-            for pref_key in ("animated", "video", "gif", "webp", "mp4", "default", "static"):
+            for pref_key in _PREVIEW_LEAF_KEYS:
                 val = _find_ci_key(node, pref_key)
                 if isinstance(val, str):
-                    _collect(val, prefer_animated=pref_key in ("animated", "video", "gif", "webp", "mp4"))
+                    _collect(
+                        val,
+                        prefer_video=pref_key in _PREVIEW_VIDEO_KEYS and (_is_video_url(val) or _url_ext(val) == ""),
+                        prefer_animated=pref_key in (*_PREVIEW_VIDEO_KEYS, "webp", "gif"),
+                    )
+
+    def _collect_nested_preview_urls(node: Any, depth: int = 0) -> None:
+        """Recursively collect RGB/RGBW preview URLs from nested dicts like previews['default']."""
+        if depth > 4 or node is None:
+            return
+        if isinstance(node, str):
+            _collect(node)
+            return
+        if not isinstance(node, dict):
+            return
+        # First check explicit RGB/RGBW sub-objects (skip AWW/W/MONO)
+        for profile_key in ("RGB", "RGBW"):
+            prof_obj = _find_ci_key(node, profile_key)
+            if prof_obj is not None:
+                _collect_nested_preview_urls(prof_obj, depth + 1)
+        # Then check layout keys
+        for layout_key in ("2d", "3d", "linear"):
+            layout_obj = _find_ci_key(node, layout_key)
+            if layout_obj is not None:
+                _collect_nested_preview_urls(layout_obj, depth + 1)
+        # Then check media leaf keys directly
+        for pref_key in _PREVIEW_LEAF_KEYS:
+            val = _find_ci_key(node, pref_key)
+            if isinstance(val, str):
+                _collect(
+                    val,
+                    prefer_video=pref_key in _PREVIEW_VIDEO_KEYS and (_is_video_url(val) or _url_ext(val) == ""),
+                    prefer_animated=pref_key in (*_PREVIEW_VIDEO_KEYS, "webp", "gif"),
+                )
+            elif isinstance(val, dict):
+                _collect_nested_preview_urls(val, depth + 1)
+        # Any other unknown non-AWW child dicts/strings
+        handled_keys = {
+            "rgb", "rgbw", "2d", "3d", "linear", *_PREVIEW_LEAF_KEYS, *_NON_RGB_PROFILE_KEYS
+        }
+        for k, v in node.items():
+            if isinstance(k, str) and k.lower() in handled_keys:
+                continue
+            if isinstance(v, (str, dict)):
+                _collect_nested_preview_urls(v, depth + 1)
 
     previews_obj = item.get("previews")
     if isinstance(previews_obj, str):
         _collect(previews_obj)
     elif isinstance(previews_obj, dict):
-        # 1. Canonical full-color previews["default"]
-        default_val = _find_ci_key(previews_obj, "default")
-        if default_val is not None:
-            _collect_from_leaf(default_val)
-
-        # 2. Layout sections: strictly RGB -> RGBW -> direct media keys (skip AWW/W/MONO!)
-        for layout_key in ("2d", "3d", "linear"):
+        # 1. previews["2d"]["RGB"], ["RGBW"], direct non-profile leaf keys
+        # 2. previews["3d"]["RGB"], ["RGBW"], direct non-profile leaf keys
+        for layout_key in ("2d", "3d"):
             layout_obj = _find_ci_key(previews_obj, layout_key)
             if isinstance(layout_obj, str):
                 _collect(layout_obj)
@@ -1345,21 +1447,39 @@ def _extract_preview_urls_with_profile(item: dict[str, Any]) -> tuple[str, str, 
                         _collect_from_leaf(prof_obj)
                 _collect_from_leaf(layout_obj)
 
-        # 2b. Also check top-level RGB/RGBW directly on previews dict if present
+        # 3. previews["default"] — recursively descend (supports nested RGB/2d/video dicts)
+        default_val = _find_ci_key(previews_obj, "default")
+        if default_val is not None:
+            _collect_nested_preview_urls(default_val)
+
+        # 4. previews["linear"]["RGB"], ["RGBW"]
+        linear_obj = _find_ci_key(previews_obj, "linear")
+        if isinstance(linear_obj, str):
+            _collect(linear_obj)
+        elif isinstance(linear_obj, dict):
+            for profile_key in ("RGB", "RGBW"):
+                prof_obj = _find_ci_key(linear_obj, profile_key)
+                if prof_obj is not None:
+                    _collect_from_leaf(prof_obj)
+            _collect_from_leaf(linear_obj)
+
+        # 5. Top-level RGB/RGBW and direct media keys on previews
         for profile_key in ("RGB", "RGBW"):
             prof_obj = _find_ci_key(previews_obj, profile_key)
             if prof_obj is not None:
                 _collect_from_leaf(prof_obj)
-
-        # 2c. Direct media keys at top of previews dict
-        for pref_key in ("animated", "video", "gif", "webp", "mp4", "static"):
+        for pref_key in _PREVIEW_LEAF_KEYS:
             val = _find_ci_key(previews_obj, pref_key)
             if isinstance(val, str):
-                _collect(val, prefer_animated=pref_key in ("animated", "video", "gif", "webp", "mp4"))
+                _collect(
+                    val,
+                    prefer_video=pref_key in _PREVIEW_VIDEO_KEYS and (_is_video_url(val) or _url_ext(val) == ""),
+                    prefer_animated=pref_key in (*_PREVIEW_VIDEO_KEYS, "webp", "gif"),
+                )
 
-    # 3. Top-level fallback fields on item
+    # 6. Top-level fallback fields on item
     for vkey in ("video_url", "videoUrl", "mp4_url", "mp4Url", "previewVideo", "preview_video"):
-        _collect(item.get(vkey), prefer_animated=True)
+        _collect(item.get(vkey), prefer_video=True, prefer_animated=True)
     for ikey in (
         "gif_url",
         "gifUrl",
@@ -1375,38 +1495,66 @@ def _extract_preview_urls_with_profile(item: dict[str, Any]) -> tuple[str, str, 
     ):
         _collect(item.get(ikey))
 
-    # 4. Fallback: inspect contentUrl / content.url only if no animated preview was found
-    has_animated = bool(candidates_video) or any(
-        _url_ext(u) in (".gif", ".webp") for u in candidates_image
-    )
-    if not has_animated:
-        content_url = _safe_url(item.get("contentUrl"))
-        if not content_url and isinstance(item.get("content"), dict):
-            content_url = _safe_url(item["content"].get("url"))
-        if content_url and _url_ext(content_url) in _ALLOWED_PREVIEW_EXTS:
-            _collect(content_url)
+    # 7. Always collect contentUrl / content.url as backup candidate for MEDIA effects
+    cloud_type = str(item.get("type") or item.get("cloud_type") or "").upper()
+    content_url = _safe_url(item.get("contentUrl"))
+    if not content_url and isinstance(item.get("content"), dict):
+        content_url = _safe_url(item["content"].get("url"))
+    if content_url:
+        c_ext = _url_ext(content_url)
+        if cloud_type == "MEDIA" or c_ext in _ALLOWED_PREVIEW_EXTS:
+            if content_url not in backup_content_urls:
+                backup_content_urls.append(content_url)
+            if c_ext in (".mp4", ".webm"):
+                if content_url not in candidates_video:
+                    candidates_video.append(content_url)
+            elif c_ext in (".gif", ".webp") and not candidates_video:
+                _collect(content_url, prefer_animated=True)
 
-    # 5. Last-resort fallback ONLY if nothing else exists: allow AWW
-    if not candidates_image and not candidates_video and isinstance(previews_obj, dict):
-        for layout_key in ("2d", "3d", "linear"):
-            layout_obj = _find_ci_key(previews_obj, layout_key)
-            if isinstance(layout_obj, dict):
-                aww_obj = _find_ci_key(layout_obj, "AWW")
-                if aww_obj is not None:
-                    _collect_from_leaf(aww_obj)
+    # 8. Last-resort fallback ONLY if zero candidates exist: allow AWW
+    if not candidates_image and not candidates_video and not backup_content_urls and isinstance(previews_obj, dict):
+        def _collect_aww_only(node: Any, depth: int = 0) -> None:
+            if depth > 4 or not isinstance(node, dict):
+                return
+            for layout_key in ("2d", "3d", "linear", "default"):
+                layout_obj = _find_ci_key(node, layout_key)
+                if isinstance(layout_obj, dict):
+                    for aww_key in ("AWW", "W", "MONO"):
+                        aww_obj = _find_ci_key(layout_obj, aww_key)
+                        if aww_obj is not None:
+                            _collect_from_leaf(aww_obj)
+                            if candidates_image or candidates_video:
+                                return
+                    _collect_aww_only(layout_obj, depth + 1)
                     if candidates_image or candidates_video:
-                        used_aww = True
-                        break
+                        return
+        _collect_aww_only(previews_obj)
+        if candidates_image or candidates_video:
+            used_aww = True
 
+    all_candidates: list[str] = []
+    seen_u: set[str] = set()
+    for u in (*candidates_video, *candidates_image, *backup_content_urls):
+        if u and u not in seen_u:
+            seen_u.add(u)
+            all_candidates.append(u)
+
+    # Keep preview_url / video_url cleanly reflecting best animated candidate
     preview_url = candidates_image[0] if candidates_image else ""
     video_url = candidates_video[0] if candidates_video else ""
-    profile_used = "AWW" if used_aww else ("RGB" if (preview_url or video_url) else "")
-    return preview_url, video_url, profile_used
+    profile_used = "AWW" if used_aww else ("RGB" if (preview_url or video_url or backup_content_urls) else "")
+    return preview_url, video_url, profile_used, all_candidates
+
+
+def _extract_preview_urls_with_profile(item: dict[str, Any]) -> tuple[str, str, str]:
+    """Extract (preview_url, video_url, source_profile) strictly preferring RGB/RGBW/default over AWW/MONO."""
+    p_url, v_url, profile_used, _ = _extract_all_preview_candidates(item)
+    return p_url, v_url, profile_used
 
 
 def _extract_preview_urls(item: dict[str, Any]) -> tuple[str, str]:
     """Extract (preview_url, video_url) strictly preferring RGB/RGBW/default over AWW."""
-    p_url, v_url, _ = _extract_preview_urls_with_profile(item)
+    p_url, v_url, _, _ = _extract_all_preview_candidates(item)
     return p_url, v_url
 
 
@@ -1485,6 +1633,8 @@ def _is_twinkly_host(url: str) -> bool:
         or host.endswith(".twinkly.com")
         or host == "illucere.com"
         or host.endswith(".illucere.com")
+        or host == "ledworks.io"
+        or host.endswith(".ledworks.io")
     )
 
 
@@ -1764,11 +1914,15 @@ class TwinklyCloudClient:
             return out
 
         def _preview_rank(rec: dict[str, Any]) -> int:
-            p_u, v_u = _extract_preview_urls(rec)
+            p_u, v_u, _, _ = _extract_all_preview_candidates(rec)
+            if v_u and _url_ext(v_u) in (".mp4", ".webm"):
+                return 4
             if v_u:
                 return 3
             ext = _url_ext(p_u)
-            if ext in (".gif", ".webp"):
+            if ext == ".webp":
+                return 3
+            if ext == ".gif":
                 return 2
             if p_u:
                 return 1
@@ -1807,6 +1961,7 @@ class TwinklyCloudClient:
                     elif not existing.get("previews") and item.get("previews"):
                         existing["previews"] = item["previews"]
                     for fill_k in (
+                        "contentUrl", "content",
                         "imageUrl", "previewUrl", "preview_url", "videoUrl", "video_url",
                         "gifUrl", "thumbnailUrl", "layoutTypes", "layoutType", "geometryType",
                         "userAttributes", "ledProfiles", "section", "category", "type",
@@ -1814,6 +1969,39 @@ class TwinklyCloudClient:
                     ):
                         if not existing.get(fill_k) and item.get(fill_k):
                             existing[fill_k] = item[fill_k]
+
+        # Enrich /v2-only or static/missing records via GET /v4/effects/source/{uuid}?fields=meta
+        detail_candidates = [
+            uid for uid in ordered_uuids if _preview_rank(merged_raw_by_uuid[uid]) <= 1
+        ][:80]
+        v4_detail_probed = 0
+        v4_detail_enriched = 0
+
+        async def _enrich_one_v4(raw_uuid: str) -> None:
+            nonlocal v4_detail_probed, v4_detail_enriched
+            async with sem:
+                v4_detail_probed += 1
+                status, data = await _get_json(f"/v4/effects/source/{raw_uuid}?fields=meta")
+                if status != 200 or not isinstance(data, dict):
+                    return
+                detail = data.get("effect") if isinstance(data.get("effect"), dict) else data
+                if not isinstance(detail, dict):
+                    return
+                existing = merged_raw_by_uuid[raw_uuid]
+                before_rank = _preview_rank(existing)
+                for k in ("previews", "content", "contentUrl", "defaultParams", "geometryType", "userAttributes"):
+                    if detail.get(k) and (k == "previews" and _preview_rank(detail) > before_rank or not existing.get(k)):
+                        existing[k] = detail[k]
+                if detail.get("tags"):
+                    existing["tags"] = _merge_tags(existing.get("tags"), detail.get("tags"))
+                for k in ("ledProfiles", "layoutTypes", "type", "category", "fps", "duration", "description"):
+                    if not existing.get(k) and detail.get(k):
+                        existing[k] = detail[k]
+                if _preview_rank(existing) > before_rank:
+                    v4_detail_enriched += 1
+
+        if detail_candidates:
+            await asyncio.gather(*(_enrich_one_v4(uid) for uid in detail_candidates))
 
         cloud_effects: list[dict[str, Any]] = []
         discovered_tag_names: list[str] = []
@@ -1871,7 +2059,7 @@ class TwinklyCloudClient:
                 _add_tag_name(tn)
 
             cat = str(tags[0] if tags else (cloud_category.title() if cloud_category else "Cloud"))
-            preview_url, video_url = _extract_preview_urls(item)
+            preview_url, video_url, _, all_candidates = _extract_all_preview_candidates(item)
             remote_preview_url = video_url or preview_url
 
             created = str(
@@ -1907,6 +2095,7 @@ class TwinklyCloudClient:
                     "preview_url": preview_url,
                     "video_url": video_url,
                     "remote_preview_url": remote_preview_url,
+                    "preview_candidates": all_candidates,
                     "fps": int(item.get("fps") or 20),
                     "duration": float(item.get("duration") or 6.0),
                     "params": {
@@ -2048,11 +2237,14 @@ class TwinklyCloudClient:
         aww_fallback_count = 0
         for eff in cloud_effects:
             raw_rec = merged_raw_by_uuid.get(str(eff.get("cloud_uuid") or "")) or {}
-            _, _, p_prof = _extract_preview_urls_with_profile(raw_rec)
+            _, _, p_prof, all_cands = _extract_all_preview_candidates(raw_rec)
             if p_prof == "AWW":
                 aww_fallback_count += 1
             p_raw = raw_rec.get("previews")
             p_keys = sorted(str(k) for k in p_raw.keys())[:10] if isinstance(p_raw, dict) else []
+            raw_cu = _safe_url(raw_rec.get("contentUrl"))
+            if not raw_cu and isinstance(raw_rec.get("content"), dict):
+                raw_cu = _safe_url(raw_rec["content"].get("url"))
             p_ext = _url_ext(str(eff.get("preview_url") or ""))
             v_ext = _url_ext(str(eff.get("video_url") or ""))
             sample_entry = {
@@ -2062,6 +2254,10 @@ class TwinklyCloudClient:
                 "preview_ext": p_ext,
                 "video_ext": v_ext,
                 "previews_keys": p_keys,
+                "previews_shape": _summarize_previews_shape(p_raw),
+                "has_content_url": bool(raw_cu),
+                "content_url_ext": _url_ext(raw_cu) if raw_cu else "",
+                "candidates_count": len(all_cands),
             }
             if eff.get("is_user_custom") and len(custom_effects_sample) < 40:
                 custom_effects_sample.append(sample_entry)
@@ -2080,6 +2276,8 @@ class TwinklyCloudClient:
             "with_video_preview": with_video_preview,
             "with_any_preview": with_any_preview,
             "aww_fallback_count": aww_fallback_count,
+            "v4_detail_probed": v4_detail_probed,
+            "v4_detail_enriched": v4_detail_enriched,
             "user_custom_count": user_custom_count,
             "categories_found": categories_found,
             "types_found": types_found,
@@ -2116,13 +2314,13 @@ class TwinklyCloudClient:
         self,
         url: str,
         *,
-        max_bytes: int = 10 * 1024 * 1024,
+        max_bytes: int = 25 * 1024 * 1024,
     ) -> tuple[bytes | None, str, str]:
         """Download a remote preview image/GIF/WebP/MP4 safely.
 
         Returns (data_or_None, ext, error_reason). Requests WITHOUT Authorization first
         (AWS S3/CloudFront presigned URLs reject extra Authorization headers with HTTP 400).
-        Retries WITH Bearer token only on 401/403 when host belongs to *.twinkly.com / *.illucere.com.
+        Retries WITH Bearer token only on 401/403 when host belongs to *.twinkly.com / *.illucere.com / *.ledworks.io.
         """
         clean_url = _safe_url(url)
         if not clean_url:
@@ -2141,7 +2339,7 @@ class TwinklyCloudClient:
                 async with session.get(
                     clean_url,
                     headers=req_headers,
-                    timeout=aiohttp.ClientTimeout(total=20.0, connect=4.0, sock_read=15.0),
+                    timeout=aiohttp.ClientTimeout(total=30.0, connect=5.0, sock_read=25.0),
                 ) as resp:
                     if resp.status in (401, 403) and idx == 0 and len(attempts) > 1:
                         last_reason = f"http_{resp.status}"
@@ -2245,37 +2443,64 @@ class TwinklyCloudClient:
         if clean_type == "MEDIA":
             params["mode"] = twinkly_fit
 
+        layout_obj: dict[str, Any] = {
+            "aspectXY": "1",
+            "aspectXZ": "1",
+            "source": (layout_source or "2d").lower(),
+            "coords": coords_b64,
+        }
+        if geometry is not None:
+            layout_obj["geometry"] = geometry
+
         payload: dict[str, Any] = {
             "sourceUUID": source_uuid,
             "ledProfile": clean_profile,
             "fps": max(1, min(60, int(fps))),
             "capacity": int(capacity),
-            "layout": {
-                "geometry": geometry,
-                "aspectXY": "1",
-                "aspectXZ": "1",
-                "source": (layout_source or "2d").lower(),
-                "coords": coords_b64,
-            },
+            "layout": layout_obj,
             "params": params,
         }
 
+        expanded_from_rgb = False
+        effective_profile = clean_profile
         async with session.post(
             f"{origin}/v3/effects/build/inline",
             json=payload,
             headers={**headers, "Content-Type": "application/json"},
             timeout=aiohttp.ClientTimeout(total=30.0, connect=5.0, sock_read=25.0),
         ) as resp:
-            if resp.status in (401, 403):
+            if resp.status == 400 and clean_profile == "RGBW":
+                # Some legacy/store effects only support RGB; retry with RGB and expand to [W,R,G,B]
+                retry_payload = {**payload, "ledProfile": "RGB"}
+                async with session.post(
+                    f"{origin}/v3/effects/build/inline",
+                    json=retry_payload,
+                    headers={**headers, "Content-Type": "application/json"},
+                    timeout=aiohttp.ClientTimeout(total=30.0, connect=5.0, sock_read=25.0),
+                ) as retry_resp:
+                    if retry_resp.status in (401, 403):
+                        raise TwinklyCloudAuthError(
+                            f"Cloud build unauthorized (HTTP {retry_resp.status}); please sign in again"
+                        )
+                    if retry_resp.status not in (200, 201, 202):
+                        err_txt = (await retry_resp.text())[:240]
+                        raise RuntimeError(
+                            f"Cloud build start failed (HTTP {retry_resp.status}): {err_txt}"
+                        )
+                    start_data = await retry_resp.json(content_type=None)
+                    effective_profile = "RGB"
+                    expanded_from_rgb = True
+            elif resp.status in (401, 403):
                 raise TwinklyCloudAuthError(
                     f"Cloud build unauthorized (HTTP {resp.status}); please sign in again"
                 )
-            if resp.status not in (200, 201, 202):
+            elif resp.status not in (200, 201, 202):
                 err_txt = (await resp.text())[:240]
                 raise RuntimeError(
                     f"Cloud build start failed (HTTP {resp.status}): {err_txt}"
                 )
-            start_data = await resp.json(content_type=None)
+            else:
+                start_data = await resp.json(content_type=None)
 
         compiled = start_data.get("compiledEffect") if isinstance(start_data, dict) else None
         build_id = str(start_data.get("buildId") or "") if isinstance(start_data, dict) else ""
@@ -2344,7 +2569,7 @@ class TwinklyCloudClient:
         if not binary:
             raise RuntimeError(f"Compiled binary unavailable (HTTP {last_status})")
 
-        bpl = 4 if clean_profile == "RGBW" else 3
+        bpl = 4 if effective_profile == "RGBW" else 3
         frame_size = int(compiled.get("frameSize") or (len(coord_list) * bpl))
         frames_count = int(compiled.get("framesCount") or 0)
         out_fps = int(compiled.get("fps") or fps)
@@ -2367,6 +2592,18 @@ class TwinklyCloudClient:
             raise RuntimeError(
                 f"Compiled frame mismatch: frames={frames_count}, bytes={len(raw_frames)}, frameSize={frame_size}"
             )
+
+        if expanded_from_rgb:
+            # Expand 3-byte RGB triplets to 4-byte Twinkly RGBW wire order [W=0, R, G, B]
+            wrgb = bytearray((len(raw_frames) // 3) * 4)
+            j = 0
+            for i in range(0, len(raw_frames), 3):
+                wrgb[j] = 0
+                wrgb[j + 1] = raw_frames[i]
+                wrgb[j + 2] = raw_frames[i + 1]
+                wrgb[j + 3] = raw_frames[i + 2]
+                j += 4
+            raw_frames = bytes(wrgb)
 
         return raw_frames, frames_count, max(1, out_fps), compiled_id
 
@@ -2571,3 +2808,223 @@ class TwinklyCloudClient:
 
     async def get_effect_packs(self) -> list[dict[str, Any]]:
         return list(CURATED_EFFECT_PACKS)
+
+
+def make_virtual_2d_square_coords(grid_size: int = 32) -> list[LedCoordinate]:
+    """Generate a virtual `grid_size x grid_size` 2D square coordinate grid (top-to-bottom row-major)."""
+    n = max(2, min(64, int(grid_size)))
+    denom = float(n - 1)
+    coords: list[LedCoordinate] = []
+    for row in range(n):
+        y = 1.0 - (2.0 * row) / denom
+        for col in range(n):
+            x = -1.0 + (2.0 * col) / denom
+            coords.append(LedCoordinate(x=x, y=y, z=0.0))
+    return coords
+
+
+def _build_fixed_gif_palette() -> tuple[bytes, list[tuple[int, int, int]]]:
+    """Build 256-color global palette: 6x6x6 RGB cube (216 colors) + 40 grayscale levels."""
+    pal = bytearray()
+    entries: list[tuple[int, int, int]] = []
+    levels = (0, 51, 102, 153, 204, 255)
+    for r in levels:
+        for g in levels:
+            for b in levels:
+                pal.extend((r, g, b))
+                entries.append((r, g, b))
+    for k in range(40):
+        v = round((k * 255) / 39)
+        pal.extend((v, v, v))
+        entries.append((v, v, v))
+    return bytes(pal), entries
+
+
+def _quantize_rgb_to_fixed_palette(raw_rgb: bytes, w: int, h: int, upscale_factor: int) -> bytes:
+    """Quantize one RGB frame to 256-color fixed palette with optional integer nearest upscale."""
+    out_w = w * upscale_factor
+    indices = bytearray(out_w * h * upscale_factor)
+    levels = (0, 51, 102, 153, 204, 255)
+    row_stride = w * 3
+    for y in range(h):
+        src_row = y * row_stride
+        row_q = bytearray(out_w)
+        for x in range(w):
+            off = src_row + x * 3
+            r = raw_rgb[off]
+            g = raw_rgb[off + 1]
+            b = raw_rgb[off + 2]
+            ri = (r + 25) // 51
+            gi = (g + 25) // 51
+            bi = (b + 25) // 51
+            if ri > 5:
+                ri = 5
+            if gi > 5:
+                gi = 5
+            if bi > 5:
+                bi = 5
+            cube_idx = ri * 36 + gi * 6 + bi
+            dr = r - levels[ri]
+            dg = g - levels[gi]
+            db = b - levels[bi]
+            cube_err = dr * dr + dg * dg + db * db
+            if max(r, g, b) - min(r, g, b) <= 18:
+                lum = (r * 77 + g * 150 + b * 29) >> 8
+                gk = (lum * 39 + 127) // 255
+                if gk > 39:
+                    gk = 39
+                gv = round((gk * 255) / 39)
+                gr = r - gv
+                gg = g - gv
+                gb = b - gv
+                gray_err = gr * gr + gg * gg + gb * gb
+                idx = 216 + gk if gray_err < cube_err else cube_idx
+            else:
+                idx = cube_idx
+            if upscale_factor == 1:
+                row_q[x] = idx
+            else:
+                dst_x = x * upscale_factor
+                for u in range(upscale_factor):
+                    row_q[dst_x + u] = idx
+        base_y = y * upscale_factor
+        for v in range(upscale_factor):
+            start = (base_y + v) * out_w
+            indices[start : start + out_w] = row_q
+    return bytes(indices)
+
+
+def _lzw_encode_gif_blocks(indices: bytes, min_code_size: int = 8) -> bytes:
+    """LSB-first LZW encoder returning GIF image data bytes (min_code_size + sub-blocks + terminator)."""
+    clear_code = 1 << min_code_size
+    eoi_code = clear_code + 1
+    code_size = min_code_size + 1
+    next_code = eoi_code + 1
+    max_table = 4096
+    table: dict[int, int] = {}
+
+    bit_buf = 0
+    bit_count = 0
+    out = bytearray()
+
+    def _emit(code: int) -> None:
+        nonlocal bit_buf, bit_count
+        bit_buf |= code << bit_count
+        bit_count += code_size
+        while bit_count >= 8:
+            out.append(bit_buf & 0xFF)
+            bit_buf >>= 8
+            bit_count -= 8
+
+    _emit(clear_code)
+    if indices:
+        prefix = indices[0]
+        for ch in indices[1:]:
+            key = (prefix << 8) | ch
+            found = table.get(key)
+            if found is not None:
+                prefix = found
+            else:
+                _emit(prefix)
+                if next_code < max_table:
+                    table[key] = next_code
+                    next_code += 1
+                    if next_code > (1 << code_size) and code_size < 12:
+                        code_size += 1
+                else:
+                    _emit(clear_code)
+                    table.clear()
+                    code_size = min_code_size + 1
+                    next_code = eoi_code + 1
+                prefix = ch
+        _emit(prefix)
+    _emit(eoi_code)
+    if bit_count > 0:
+        out.append(bit_buf & 0xFF)
+
+    blocks = bytearray((min_code_size,))
+    total = len(out)
+    pos = 0
+    while pos < total:
+        end = min(total, pos + 255)
+        blocks.append(end - pos)
+        blocks.extend(out[pos:end])
+        pos = end
+    blocks.append(0)
+    return bytes(blocks)
+
+
+def encode_rgb_frames_to_gif(
+    raw_rgb: bytes,
+    width: int,
+    height: int,
+    frames_count: int,
+    fps: int = 15,
+    upscale_to: int = 96,
+) -> bytes:
+    """Encode raw packed RGB frames to an animated GIF89a (uses Pillow when available, stdlib LZW fallback)."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    fc = max(1, int(frames_count))
+    frame_bytes = w * h * 3
+    if len(raw_rgb) < fc * frame_bytes:
+        fc = len(raw_rgb) // frame_bytes
+    if fc < 1:
+        raise ValueError("Insufficient RGB frame data to encode GIF")
+
+    delay_ms = max(20, round(1000 / max(1, int(fps))))
+    delay_cs = max(2, round(delay_ms / 10))
+    target_w = int(upscale_to) if upscale_to and upscale_to > w else w
+    target_h = int(upscale_to) if upscale_to and upscale_to > h else h
+
+    try:
+        from io import BytesIO
+        from PIL import Image  # type: ignore[import-not-found]
+
+        pil_frames = []
+        for fi in range(fc):
+            chunk = raw_rgb[fi * frame_bytes : (fi + 1) * frame_bytes]
+            img = Image.frombytes("RGB", (w, h), chunk)
+            if target_w != w or target_h != h:
+                img = img.resize((target_w, target_h), Image.Resampling.BILINEAR)
+            pil_frames.append(img.convert("P", palette=Image.Palette.ADAPTIVE, colors=256))
+        buf = BytesIO()
+        pil_frames[0].save(
+            buf,
+            format="GIF",
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=delay_ms,
+            loop=0,
+            optimize=True,
+        )
+        return buf.getvalue()
+    except ImportError:
+        pass
+
+    # Pure-Python GIF89a fallback (zero external dependencies)
+    upscale_factor = max(1, target_w // w) if w == h else 1
+    out_w = w * upscale_factor
+    out_h = h * upscale_factor
+    palette_bytes, _ = _build_fixed_gif_palette()
+
+    gif = bytearray()
+    gif.extend(b"GIF89a")
+    # Logical Screen Descriptor: GCT flag=1, color res=7 (8-bit), sort=0, size=7 (256 colors)
+    gif.extend(struct.pack("<HHBBB", out_w, out_h, 0xF7, 0, 0))
+    gif.extend(palette_bytes)
+    # NETSCAPE2.0 looping application extension (infinite loop)
+    if fc > 1:
+        gif.extend(b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\x00\x00\x00")
+
+    for fi in range(fc):
+        chunk = raw_rgb[fi * frame_bytes : (fi + 1) * frame_bytes]
+        indices = _quantize_rgb_to_fixed_palette(chunk, w, h, upscale_factor)
+        # Graphic Control Extension: disposal=1 (do not dispose), no transparency
+        gif.extend(struct.pack("<BBBBHBB", 0x21, 0xF9, 0x04, 0x04, delay_cs, 0, 0))
+        # Image Descriptor
+        gif.extend(struct.pack("<BHHHHB", 0x2C, 0, 0, out_w, out_h, 0))
+        gif.extend(_lzw_encode_gif_blocks(indices, 8))
+
+    gif.append(0x3B)
+    return bytes(gif)

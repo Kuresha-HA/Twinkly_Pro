@@ -878,7 +878,7 @@ export function renderEffectCanvas(canvas, preset, params, phase, renderStyle = 
   const style = resolveRenderStyle(preset, renderStyle);
 
   if (style === "hd_shader") {
-    const res = isMainPreview ? 160 : 88;
+    const res = isMainPreview ? 224 : 112;
     if (canvas.width !== res || canvas.height !== res) {
       canvas.width = res;
       canvas.height = res;

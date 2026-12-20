@@ -1,5 +1,5 @@
 /**
- * Twinkly Studio Pro v0.10.0 — Embedded Custom Web Panel for Home Assistant
+ * Twinkly Studio Pro v0.10.1 — Embedded Custom Web Panel for Home Assistant
  * Full mobile-app parity: Controls, Music Moods/Drivers, Hardware Timer, Live Real Cloud Gallery
  * (5-column clean grid), Cloud Binary Compiler (/v3/effects/build/inline), GIF/Video Import,
  * 3-Mode Mapping, Disk Cache & Scenes.
@@ -9,8 +9,8 @@ import {
   FIT_MODE_LABELS,
   FIT_MODE_SHORT,
   renderTileFrame,
-} from "./effects_engine.js?v=0.10.0";
-import { TwinklyPreviewRenderer } from "./preview_renderer.js?v=0.10.0";
+} from "./effects_engine.js?v=0.10.1";
+import { TwinklyPreviewRenderer } from "./preview_renderer.js?v=0.10.1";
 
 const _SEC_PER_MIN = 60;
 const _MIN_PER_DAY = 1440;
@@ -40,7 +40,7 @@ class TwinklyProPanel extends HTMLElement {
     this._statusMsg = "";
     this._statusType = "info";
 
-    this._version = "0.10.0";
+    this._version = "0.10.1";
     this._devices = [];
     this._presets = {};
     this._musicPresets = [];
@@ -113,6 +113,9 @@ class TwinklyProPanel extends HTMLElement {
     this._visibleTiles = new Set();
     this._tileObserver = null;
     this._videoObserver = null;
+    this._activeVideos = new Set();
+    this._tileBlobUrls = [];
+    this._tileBlobFallbackTried = new Set();
     this._busy = new Set();
     this._searchTimer = null;
     this._previewRenderer = new TwinklyPreviewRenderer(
@@ -155,10 +158,60 @@ class TwinklyProPanel extends HTMLElement {
       this._videoObserver.disconnect();
       this._videoObserver = null;
     }
-    this.shadowRoot?.querySelectorAll("video[data-video-src]").forEach((v) => {
-      try { v.pause(); v.removeAttribute("src"); v.load(); } catch {}
-    });
+    this._unmountAllTileVideos();
+    this._revokeTileBlobUrls();
     this._previewRenderer?.destroy();
+  }
+
+  _revokeTileBlobUrls() {
+    if (this._tileBlobUrls && this._tileBlobUrls.length) {
+      for (const u of this._tileBlobUrls) {
+        try { URL.revokeObjectURL(u); } catch {}
+      }
+      this._tileBlobUrls = [];
+    }
+    if (this._tileBlobFallbackTried) this._tileBlobFallbackTried.clear();
+  }
+
+  _unmountAllTileVideos() {
+    const vids = this.shadowRoot?.querySelectorAll("video[data-video-src]") || [];
+    vids.forEach((v) => {
+      try {
+        v.pause();
+        if (v.hasAttribute("src")) {
+          v.removeAttribute("src");
+          v.load();
+        }
+      } catch {}
+    });
+    if (this._activeVideos) this._activeVideos.clear();
+  }
+
+  _isStaticImageUrl(url) {
+    const clean = String(url || "").split("?", 1)[0].split("#", 1)[0].toLowerCase();
+    return clean.endsWith(".jpg") || clean.endsWith(".jpeg") || clean.endsWith(".png");
+  }
+
+  _renderTileMediaHtml(item) {
+    const safeVideo = this._safeUrl(item?.video_url);
+    const safePreview = this._safeUrl(item?.preview_url);
+    const source = String(item?.source || "");
+    const rstyle = item?.render_style || "";
+    const fbAttrs = `data-fb-source="${this._esc(source)}" data-fb-preset="${this._esc(item?.preset || "rainbow_wave")}" data-fb-style="${this._esc(rstyle)}" data-fb-params="${this._tileParamsAttr(item)}"`;
+    if (safeVideo) {
+      return `<video data-video-src="${this._esc(safeVideo)}" loop muted playsinline preload="none" ${fbAttrs}></video>`;
+    }
+    if (safePreview) {
+      const staticBadge =
+        item?.is_static_preview || this._isStaticImageUrl(safePreview)
+          ? `<span class="eff-dot-static" title="Статичное превью">🖼</span>`
+          : "";
+      return `<img src="${this._esc(safePreview)}" alt="${this._esc(item?.name || "")}" loading="lazy" ${fbAttrs} />${staticBadge}`;
+    }
+    if (source === "cloud") {
+      return `<div class="eff-cloud-placeholder" title="Превью недоступно — выполните синхронизацию в ☁️ Облако"><span>☁️</span><small>Нет превью</small></div>`;
+    }
+    return `<canvas width="112" height="112" data-tile-preset="${this._esc(item?.preset || "rainbow_wave")}" data-tile-style="${this._esc(rstyle)}" data-tile-params="${this._tileParamsAttr(item)}"></canvas>`;
   }
 
   get _currentDevice() {
@@ -260,7 +313,7 @@ class TwinklyProPanel extends HTMLElement {
     this._updateStatus("Загрузка Twinkly Studio...", "info");
     try {
       const res = await this._hass.callWS({ type: "twinkly_pro/get_state" });
-      this._version = res.version || "0.10.0";
+      this._version = res.version || "0.10.1";
       this._devices = res.devices || [];
       this._presets = res.presets || {};
       this._musicPresets = res.music_presets || [];
@@ -634,6 +687,7 @@ class TwinklyProPanel extends HTMLElement {
       this._videoObserver = null;
     }
     this._visibleTiles.clear();
+    this._unmountAllTileVideos();
 
     const tiles = this.shadowRoot?.querySelectorAll("canvas[data-tile-preset]") || [];
     if (tiles.length) {
@@ -653,19 +707,12 @@ class TwinklyProPanel extends HTMLElement {
       }
     }
 
-    // Virtualize <video> tiles so Chromium/Safari never exhaust WebMediaPlayer decoder slots
+    // Virtualize <video> tiles (cap concurrent active decoders to 28 so Chromium never stalls on 200+ HD MP4s)
+    const MAX_ACTIVE_VIDEOS = 28;
     const videos = this.shadowRoot?.querySelectorAll("video[data-video-src]") || [];
     if (videos.length) {
-      const mountVideo = (vid) => {
-        const src = vid.dataset.videoSrc;
-        if (!src) return;
-        if (vid.getAttribute("src") !== src) {
-          vid.src = src;
-        }
-        const p = vid.play();
-        if (p && typeof p.catch === "function") p.catch(() => {});
-      };
       const unmountVideo = (vid) => {
+        this._activeVideos.delete(vid);
         try {
           vid.pause();
           if (vid.hasAttribute("src")) {
@@ -673,6 +720,26 @@ class TwinklyProPanel extends HTMLElement {
             vid.load();
           }
         } catch {}
+      };
+      const mountVideo = (vid) => {
+        const src = vid.dataset.videoSrc;
+        if (!src) return;
+        if (this._activeVideos.has(vid) && vid.getAttribute("src") === src) {
+          const p = vid.play();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+          return;
+        }
+        while (this._activeVideos.size >= MAX_ACTIVE_VIDEOS) {
+          const oldest = this._activeVideos.values().next().value;
+          if (!oldest || oldest === vid) break;
+          unmountVideo(oldest);
+        }
+        if (vid.getAttribute("src") !== src) {
+          vid.src = src;
+        }
+        this._activeVideos.add(vid);
+        const p = vid.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
       };
       if (typeof IntersectionObserver !== "function") {
         videos.forEach((v, idx) => {
@@ -687,31 +754,71 @@ class TwinklyProPanel extends HTMLElement {
               else unmountVideo(vid);
             }
           },
-          { rootMargin: "240px 0px", threshold: 0.01 }
+          { rootMargin: "60px 0px", threshold: 0.05 }
         );
         videos.forEach((v) => this._videoObserver.observe(v));
       }
     }
 
-    // Graceful fallback: replace any broken <img> / <video> (tiles, packs, and main preview) with a live <canvas>
+    // Graceful fallback: retry same-origin <video> with Bearer/Blob on auth error, else cloud placeholder (never fake shader!)
+    const makeCloudPlaceholder = () => {
+      const div = document.createElement("div");
+      div.className = "eff-cloud-placeholder";
+      div.title = "Превью недоступно — выполните синхронизацию в ☁️ Облако";
+      div.innerHTML = `<span>☁️</span><small>Нет превью</small>`;
+      return div;
+    };
     const mediaEls = this.shadowRoot?.querySelectorAll(
       ".eff-preview-wrap img[data-fb-preset], .eff-preview-wrap video[data-fb-preset], .pack-thumbs img[data-fb-preset], .pack-thumbs video[data-fb-preset]"
     ) || [];
     mediaEls.forEach((el) => {
       if (el.dataset.fbBound) return;
       el.dataset.fbBound = "1";
-      el.addEventListener("error", () => {
+      el.addEventListener("error", async () => {
         if (!el.parentNode) return;
+        const origUrl = el.dataset.videoSrc || el.getAttribute("src") || "";
+        if (
+          el.tagName === "VIDEO" &&
+          origUrl.startsWith("/") &&
+          !this._tileBlobFallbackTried.has(origUrl)
+        ) {
+          this._tileBlobFallbackTried.add(origUrl);
+          try {
+            const tok = this._hass?.auth?.data?.access_token || "";
+            let resp = await fetch(origUrl, { credentials: "same-origin" });
+            if ((resp.status === 401 || resp.status === 403) && tok) {
+              resp = await fetch(origUrl, {
+                credentials: "same-origin",
+                headers: { Authorization: `Bearer ${tok}` },
+              });
+            }
+            if (resp.ok && el.isConnected) {
+              const blob = await resp.blob();
+              const objUrl = URL.createObjectURL(blob);
+              this._tileBlobUrls.push(objUrl);
+              el.src = objUrl;
+              const p = el.play();
+              if (p && typeof p.catch === "function") p.catch(() => {});
+              return;
+            }
+          } catch {}
+        }
+        if (el.tagName === "VIDEO") this._activeVideos.delete(el);
+        if (!el.parentNode) return;
+        if (el.dataset.fbSource === "cloud") {
+          el.replaceWith(makeCloudPlaceholder());
+          return;
+        }
         const c = document.createElement("canvas");
-        c.width = 88;
-        c.height = 88;
+        c.width = 112;
+        c.height = 112;
         c.setAttribute("data-tile-preset", el.dataset.fbPreset || "rainbow_wave");
         c.setAttribute("data-tile-style", el.dataset.fbStyle || "");
         c.setAttribute("data-tile-params", el.dataset.fbParams || "{}");
         el.replaceWith(c);
         if (this._tileObserver) this._tileObserver.observe(c);
         else this._visibleTiles.add(c);
-      }, { once: true });
+      });
     });
 
     const mainMedia = this.shadowRoot?.querySelector(".preview-media-box video, .preview-media-box img");
@@ -720,10 +827,14 @@ class TwinklyProPanel extends HTMLElement {
       mainMedia.addEventListener("error", () => {
         const box = mainMedia.closest(".preview-media-box");
         if (!box) return;
+        if (mainMedia.dataset.fbSource === "cloud") {
+          box.innerHTML = `<div class="eff-cloud-placeholder preview-main-placeholder"><span>☁️</span><small>Превью недоступно — нажмите ☁️ Облако → Синхронизировать</small></div>`;
+          return;
+        }
         const c = document.createElement("canvas");
         c.id = "led-preview-canvas";
-        c.width = 160;
-        c.height = 160;
+        c.width = 224;
+        c.height = 224;
         box.replaceWith(c);
       }, { once: true });
     }
@@ -1023,6 +1134,17 @@ class TwinklyProPanel extends HTMLElement {
         }
         .eff-dot-cache { position: absolute; bottom: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: #34d399; box-shadow: 0 0 6px #34d399; }
         .eff-dot-fav { position: absolute; top: 6px; right: 6px; font-size: 12px; color: #facc15; text-shadow: 0 1px 4px #000; }
+        .eff-dot-static { position: absolute; bottom: 5px; left: 6px; font-size: 10px; line-height: 1; padding: 2px 4px; border-radius: 5px; background: rgba(6,4,14,0.72); color: #e2daf5; border: 1px solid rgba(255,255,255,0.14); }
+        .eff-cloud-placeholder {
+          width: 100%; height: 100%; display: flex; flex-direction: column;
+          align-items: center; justify-content: center; gap: 4px;
+          background: radial-gradient(circle at 50% 35%, #231b3c 0%, #0d091c 100%);
+          color: #a99ec4; text-align: center; padding: 6px;
+        }
+        .eff-cloud-placeholder span { font-size: 20px; line-height: 1; opacity: 0.85; }
+        .eff-cloud-placeholder small { font-size: 10px; line-height: 1.2; opacity: 0.8; }
+        .preview-main-placeholder span { font-size: 32px; }
+        .preview-main-placeholder small { font-size: 12px; max-width: 200px; }
         .preview-sticky { position: sticky; top: 14px; }
         .diag-pre { background: #0a0714; border: 1px solid #2b2244; border-radius: 10px; padding: 10px; font-family: monospace; font-size: 11px; color: #c4b5fd; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 
@@ -1034,6 +1156,9 @@ class TwinklyProPanel extends HTMLElement {
         }
         .pack-thumbs { display: flex; gap: 4px; }
         .pack-thumbs canvas, .pack-thumbs img, .pack-thumbs video { width: 42px; height: 42px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.22); object-fit: cover; display: block; }
+        .pack-thumbs .eff-cloud-placeholder { width: 42px; height: 42px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.22); padding: 2px; gap: 0; }
+        .pack-thumbs .eff-cloud-placeholder span { font-size: 16px; }
+        .pack-thumbs .eff-cloud-placeholder small, .pack-thumbs .eff-dot-static { display: none; }
         .pack-name { font-size: 20px; font-weight: 700; margin: 12px 0 4px; }
         .pack-desc { font-size: 12px; color: rgba(255,255,255,0.82); margin: 0 0 10px; }
 
@@ -1091,6 +1216,7 @@ class TwinklyProPanel extends HTMLElement {
   _renderContent() {
     const container = this.shadowRoot?.querySelector("#studio-body");
     if (!container) return;
+    this._unmountAllTileVideos();
 
     const dev = this._currentDevice;
     if (!dev) {
@@ -1175,13 +1301,17 @@ class TwinklyProPanel extends HTMLElement {
                   ? "fill"
                   : "cover";
               if (this._previewView === "square" && (safeV || safeP)) {
+                const fbSource = this._esc(selTpl?.source || "");
                 return `<div class="preview-media-box">${
                   safeV
-                    ? `<video src="${this._esc(safeV)}" autoplay loop muted playsinline style="object-fit:${fitCss};"></video>`
-                    : `<img src="${this._esc(safeP)}" alt="${this._esc(selTpl.name)}" style="object-fit:${fitCss};" />`
+                    ? `<video src="${this._esc(safeV)}" data-fb-source="${fbSource}" autoplay loop muted playsinline style="object-fit:${fitCss};"></video>`
+                    : `<img src="${this._esc(safeP)}" data-fb-source="${fbSource}" alt="${this._esc(selTpl.name)}" style="object-fit:${fitCss};" />`
                 }</div>`;
               }
-              return `<canvas id="led-preview-canvas" width="160" height="160"></canvas>`;
+              if (this._previewView === "square" && selTpl?.source === "cloud") {
+                return `<div class="preview-media-box"><div class="eff-cloud-placeholder preview-main-placeholder"><span>☁️</span><small>Превью недоступно — нажмите ☁️ Облако → Синхронизировать</small></div></div>`;
+              }
+              return `<canvas id="led-preview-canvas" width="224" height="224"></canvas>`;
             })()}
             <div style="margin-top:8px; text-align:center; font-size:11px; color:#9c92b8;">
               Режим маппинга: <b>${this._esc(FIT_MODE_SHORT[this._fitMode])}</b>
@@ -1483,21 +1613,11 @@ class TwinklyProPanel extends HTMLElement {
               ? items
                   .map((item) => {
                     const isFav = this._favorites.has(item.id);
-                    const safeVideo = this._safeUrl(item.video_url);
-                    const safePreview = this._safeUrl(item.preview_url);
                     const hasCache = Boolean((dev?.cached_effects?.[item.id] || []).length);
-                    const rstyle = item.render_style || "";
-                    const fbAttrs = `data-fb-preset="${this._esc(item.preset)}" data-fb-style="${this._esc(rstyle)}" data-fb-params="${this._tileParamsAttr(item)}"`;
                     return `
                       <div class="eff-tile ${this._previewEffectId === item.id ? "preview-active" : ""}" data-gallery-preview="${this._esc(item.id)}" title="${this._esc(item.description || item.name)}">
                         <div class="eff-preview-wrap">
-                          ${
-                            safeVideo
-                              ? `<video data-video-src="${this._esc(safeVideo)}" loop muted playsinline preload="none" ${fbAttrs}></video>`
-                              : safePreview
-                              ? `<img src="${this._esc(safePreview)}" alt="${this._esc(item.name)}" loading="lazy" ${fbAttrs} />`
-                              : `<canvas width="88" height="88" data-tile-preset="${this._esc(item.preset)}" data-tile-style="${this._esc(rstyle)}" data-tile-params="${this._tileParamsAttr(item)}"></canvas>`
-                          }
+                          ${this._renderTileMediaHtml(item)}
                           ${isFav ? `<span class="eff-dot-fav">★</span>` : ""}
                           ${hasCache ? `<span class="eff-dot-cache" title="В кэше (${(dev.cached_effects[item.id] || []).length}/3)"></span>` : ""}
                         </div>
@@ -1530,21 +1650,11 @@ class TwinklyProPanel extends HTMLElement {
             <div class="gallery-grid">
               ${effs
                 .map((item) => {
-                  const safeVideo = this._safeUrl(item.video_url);
-                  const safePreview = this._safeUrl(item.preview_url);
                   const isFav = this._favorites.has(item.id);
-                  const rstyle = item.render_style || "";
-                  const fbAttrs = `data-fb-preset="${this._esc(item.preset)}" data-fb-style="${this._esc(rstyle)}" data-fb-params="${this._tileParamsAttr(item)}"`;
                   return `
                 <div class="eff-tile ${this._previewEffectId === item.id ? "preview-active" : ""}" data-gallery-preview="${this._esc(item.id)}" title="${this._esc(item.description || item.name)}">
                   <div class="eff-preview-wrap">
-                    ${
-                      safeVideo
-                        ? `<video data-video-src="${this._esc(safeVideo)}" loop muted playsinline preload="none" ${fbAttrs}></video>`
-                        : safePreview
-                        ? `<img src="${this._esc(safePreview)}" alt="${this._esc(item.name)}" loading="lazy" ${fbAttrs} />`
-                        : `<canvas width="88" height="88" data-tile-preset="${this._esc(item.preset)}" data-tile-style="${this._esc(rstyle)}" data-tile-params="${this._tileParamsAttr(item)}"></canvas>`
-                    }
+                    ${this._renderTileMediaHtml(item)}
                     ${isFav ? `<span class="eff-dot-fav">★</span>` : ""}
                     ${(dev?.cached_effects?.[item.id] || []).length ? `<span class="eff-dot-cache"></span>` : ""}
                   </div>
@@ -1584,15 +1694,7 @@ class TwinklyProPanel extends HTMLElement {
                 <div class="pack-card" style="background:${safeGrad};" data-open-pack="${this._esc(p.id)}">
                   <div class="pack-thumbs">
                     ${thumbs
-                      .map((t) => {
-                        const safeV = this._safeUrl(t.video_url);
-                        const safeP = this._safeUrl(t.preview_url);
-                        const rstyle = t.render_style || "";
-                        const fbAttrs = `data-fb-preset="${this._esc(t.preset)}" data-fb-style="${this._esc(rstyle)}" data-fb-params="${this._tileParamsAttr(t)}"`;
-                        if (safeV) return `<video data-video-src="${this._esc(safeV)}" loop muted playsinline preload="none" ${fbAttrs}></video>`;
-                        if (safeP) return `<img src="${this._esc(safeP)}" alt="${this._esc(t.name)}" loading="lazy" ${fbAttrs} />`;
-                        return `<canvas width="88" height="88" data-tile-preset="${this._esc(t.preset)}" data-tile-style="${this._esc(rstyle)}" data-tile-params="${this._tileParamsAttr(t)}"></canvas>`;
-                      })
+                      .map((t) => this._renderTileMediaHtml(t))
                       .join("")}
                   </div>
                   <div>
@@ -2244,21 +2346,11 @@ class TwinklyProPanel extends HTMLElement {
         ? items
             .map((item) => {
               const isFav = this._favorites.has(item.id);
-              const safeVideo = this._safeUrl(item.video_url);
-              const safePreview = this._safeUrl(item.preview_url);
               const hasCache = Boolean((dev?.cached_effects?.[item.id] || []).length);
-              const rstyle = item.render_style || "";
-              const fbAttrs = `data-fb-preset="${this._esc(item.preset)}" data-fb-style="${this._esc(rstyle)}" data-fb-params="${this._tileParamsAttr(item)}"`;
               return `
                 <div class="eff-tile ${this._previewEffectId === item.id ? "preview-active" : ""}" data-gallery-preview="${this._esc(item.id)}" title="${this._esc(item.description || item.name)}">
                   <div class="eff-preview-wrap">
-                    ${
-                      safeVideo
-                        ? `<video data-video-src="${this._esc(safeVideo)}" loop muted playsinline preload="none" ${fbAttrs}></video>`
-                        : safePreview
-                        ? `<img src="${this._esc(safePreview)}" alt="${this._esc(item.name)}" loading="lazy" ${fbAttrs} />`
-                        : `<canvas width="88" height="88" data-tile-preset="${this._esc(item.preset)}" data-tile-style="${this._esc(rstyle)}" data-tile-params="${this._tileParamsAttr(item)}"></canvas>`
-                    }
+                    ${this._renderTileMediaHtml(item)}
                     ${isFav ? `<span class="eff-dot-fav">★</span>` : ""}
                     ${hasCache ? `<span class="eff-dot-cache" title="В кэше (${(dev.cached_effects[item.id] || []).length}/3)"></span>` : ""}
                   </div>

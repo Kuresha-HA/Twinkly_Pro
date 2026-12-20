@@ -1701,6 +1701,237 @@ def test_extract_preview_urls_prefers_rgb_over_aww() -> None:
     assert _extract_preview_urls(item_rgbw) == ("https://cdn.example.com/snow_rgbw.gif", "")
 
 
+def test_extract_all_preview_candidates_prefers_2d_rgb_mp4_and_media_content_url() -> None:
+    """Verify _extract_all_preview_candidates prioritizes 2d RGB MP4, parses nested default, and keeps backup contentUrl."""
+    from custom_components.twinkly_pro.twinkly_client.cloud import (
+        _extract_all_preview_candidates,
+        _is_twinkly_host,
+    )
+
+    # 1. 2d.RGB.mp4 beats previews.default.gif
+    item_mp4 = {
+        "name": "ChristmasBeams",
+        "type": "NATIVE",
+        "previews": {
+            "default": "https://cdn.example.com/lowres_default.gif",
+            "2d": {
+                "AWW": {"mp4": "https://cdn.example.com/aww.mp4"},
+                "RGB": {
+                    "animated": "https://cdn.example.com/hd_2d_rgb.mp4",
+                    "gif": "https://cdn.example.com/low_2d_rgb.gif",
+                },
+            },
+        },
+    }
+    p_u, v_u, prof, cands = _extract_all_preview_candidates(item_mp4)
+    assert v_u == "https://cdn.example.com/hd_2d_rgb.mp4"
+    assert p_u == "https://cdn.example.com/low_2d_rgb.gif"
+    assert prof == "RGB"
+    assert cands[0] == "https://cdn.example.com/hd_2d_rgb.mp4"
+    assert "https://cdn.example.com/lowres_default.gif" in cands
+    assert "https://cdn.example.com/aww.mp4" not in cands
+
+    # 2. Nested previews.default dict skips AWW and extracts RGB URL
+    item_nested = {
+        "name": "Pacman1",
+        "type": "MEDIA",
+        "previews": {
+            "default": {
+                "AWW": {"url": "https://cdn.example.com/pac_aww.gif"},
+                "RGB": {"url": "https://cdn.example.com/pac_rgb.mp4"},
+            }
+        },
+        "contentUrl": "https://cdn.ledworks.io/assets/noext-asset-id",
+    }
+    p_n, v_n, prof_n, cands_n = _extract_all_preview_candidates(item_nested)
+    assert v_n == "https://cdn.example.com/pac_rgb.mp4"
+    assert p_n == ""
+    assert prof_n == "RGB"
+    assert "https://cdn.example.com/pac_aww.gif" not in cands_n
+    assert "https://cdn.ledworks.io/assets/noext-asset-id" in cands_n
+
+    # 3. _is_twinkly_host recognizes ledworks.io
+    assert _is_twinkly_host("https://cdn.ledworks.io/foo") is True
+    assert _is_twinkly_host("https://evil.example.com/foo") is False
+
+
+@pytest.mark.asyncio
+async def test_cloud_catalog_enriches_v2_only_effects_via_v4_detail() -> None:
+    """Verify /v2-only static effects probe GET /v4/effects/source/{uuid}?fields=meta for HD previews."""
+    detail_calls: list[str] = []
+
+    async def handle_v4_all(request: web.Request) -> web.Response:
+        return web.json_response({"count": 0, "effects": [], "next_page": None})
+
+    async def handle_v2_all(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "count": 2,
+                "effects": [
+                    {
+                        "uuid": "uuid-batsignal",
+                        "name": "Bat-Signal",
+                        "type": "MEDIA",
+                        "category": "store",
+                        "imageUrl": "https://cdn.example.com/bat.jpg",
+                        "contentUrl": "https://cdn.example.com/bat-raw",
+                    },
+                    {
+                        "uuid": "uuid-bubbly",
+                        "name": "Bubbly",
+                        "type": "MEDIA",
+                        "category": "store",
+                        "imageUrl": "https://cdn.example.com/bubbly.jpg",
+                    },
+                ],
+                "next_page": None,
+            }
+        )
+
+    async def handle_v4_detail(request: web.Request) -> web.Response:
+        uid = request.match_info["uid"]
+        detail_calls.append(uid)
+        if uid == "uuid-batsignal":
+            return web.json_response(
+                {
+                    "uuid": uid,
+                    "previews": {
+                        "2d": {
+                            "RGB": {"video": "https://cdn.example.com/bat_hd.mp4"}
+                        }
+                    },
+                }
+            )
+        return web.Response(status=404)
+
+    async def handle_empty(request: web.Request) -> web.Response:
+        return web.json_response({})
+
+    app = web.Application()
+    app.router.add_get("/v4/effects/source", handle_v4_all)
+    app.router.add_get("/v4/effects/source/{uid}", handle_v4_detail)
+    app.router.add_get("/v2/effects/source", handle_v2_all)
+    app.router.add_get("/v2/users/me", handle_empty)
+    app.router.add_get("/v2/devices", handle_empty)
+    app.router.add_get("/v2/objects", handle_empty)
+    app.router.add_get("/v3/installations", handle_empty)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    import custom_components.twinkly_pro.twinkly_client.cloud as cloud_mod
+
+    old_base = cloud_mod.TWINKLY_CLOUD_BASE
+    cloud_mod.TWINKLY_CLOUD_BASE = f"http://127.0.0.1:{port}/v2"
+    try:
+        cloud = TwinklyCloudClient()
+        cloud.set_token("tok-123")
+        res = await cloud.fetch_cloud_effects_catalog(verbose_log=False)
+        by_uuid = {e["cloud_uuid"]: e for e in res["cloud_effects"]}
+        assert "uuid-batsignal" in detail_calls
+        assert "uuid-bubbly" in detail_calls
+        assert by_uuid["uuid-batsignal"]["video_url"] == "https://cdn.example.com/bat_hd.mp4"
+        assert "https://cdn.example.com/bat-raw" in by_uuid["uuid-batsignal"]["preview_candidates"]
+        assert res["diagnostics"]["v4_detail_probed"] == 2
+        assert res["diagnostics"]["v4_detail_enriched"] == 1
+        assert "previews_shape" in res["diagnostics"]["static_or_missing_sample"][0]
+        await cloud.close()
+    finally:
+        cloud_mod.TWINKLY_CLOUD_BASE = old_base
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_cloud_compile_omits_null_geometry_and_retries_rgbw_as_rgb() -> None:
+    """Verify compile_cloud_effect omits null geometry and retries RGBW->RGB on HTTP 400 expanding to [W=0,R,G,B]."""
+    seen_payloads: list[dict[str, Any]] = []
+    rgb_frame = bytes([10, 20, 30, 200, 150, 100])  # 2 RGB LEDs
+
+    async def handle_build(request: web.Request) -> web.Response:
+        body = await request.json()
+        seen_payloads.append(body)
+        if body["ledProfile"] == "RGBW":
+            return web.Response(status=400, text="RGBW unsupported")
+        return web.json_response(
+            {
+                "compiledEffect": {
+                    "id": "comp-rgb",
+                    "frameSize": 6,
+                    "framesCount": 1,
+                    "fps": 15,
+                }
+            }
+        )
+
+    async def handle_bin(request: web.Request) -> web.Response:
+        return web.Response(body=(b"\x00" * 46) + rgb_frame, content_type="application/octet-stream")
+
+    app = web.Application()
+    app.router.add_post("/v3/effects/build/inline", handle_build)
+    app.router.add_get("/v3/effects/compiled/inline/comp-rgb/binary", handle_bin)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    import custom_components.twinkly_pro.twinkly_client.cloud as cloud_mod
+
+    old_base = cloud_mod.TWINKLY_CLOUD_BASE
+    cloud_mod.TWINKLY_CLOUD_BASE = f"http://127.0.0.1:{port}/v2"
+    try:
+        cloud = TwinklyCloudClient()
+        cloud.set_token("tok-123")
+        raw, fc, out_fps, cid = await cloud.compile_cloud_effect(
+            source_uuid="u-rgb-only",
+            coordinates=[LedCoordinate(x=0.0, y=0.0, z=0.0), LedCoordinate(x=1.0, y=1.0, z=0.0)],
+            led_profile="RGBW",
+            fps=15,
+            geometry=None,
+        )
+        assert len(seen_payloads) == 2
+        assert "geometry" not in seen_payloads[0]["layout"]
+        assert seen_payloads[0]["ledProfile"] == "RGBW"
+        assert seen_payloads[1]["ledProfile"] == "RGB"
+        assert fc == 1 and out_fps == 15 and cid == "comp-rgb"
+        # Expanded to [W=0, R, G, B]
+        assert raw == bytes([0, 10, 20, 30, 0, 200, 150, 100])
+        await cloud.close()
+    finally:
+        cloud_mod.TWINKLY_CLOUD_BASE = old_base
+        await runner.cleanup()
+
+
+def test_encode_rgb_frames_to_gif_and_virtual_coords() -> None:
+    """Verify virtual 2D square coords and pure-Python multi-frame GIF89a encoding."""
+    import struct
+    from custom_components.twinkly_pro.twinkly_client import (
+        encode_rgb_frames_to_gif,
+        make_virtual_2d_square_coords,
+    )
+
+    coords = make_virtual_2d_square_coords(8)
+    assert len(coords) == 64
+    assert coords[0].x == pytest.approx(-1.0) and coords[0].y == pytest.approx(1.0)
+    assert coords[-1].x == pytest.approx(1.0) and coords[-1].y == pytest.approx(-1.0)
+
+    # Build 2 frames of 4x4 RGB (frame 0 = red/blue stripes, frame 1 = green/white)
+    f0 = bytes([255, 0, 0, 0, 0, 255] * 8)
+    f1 = bytes([0, 255, 0, 255, 255, 255] * 8)
+    gif = encode_rgb_frames_to_gif(f0 + f1, 4, 4, 2, fps=10, upscale_to=8)
+    assert gif[:6] == b"GIF89a"
+    w, h = struct.unpack("<HH", gif[6:10])
+    assert (w, h) == (8, 8)
+    assert b"NETSCAPE2.0" in gif
+    assert gif[-1] == 0x3B
+    assert len(gif) > 800
+
+
+
 
 
 

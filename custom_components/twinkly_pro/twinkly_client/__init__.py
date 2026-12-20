@@ -13,6 +13,8 @@ from .cloud import (
     CloudAccountResult,
     TwinklyCloudAuthError,
     TwinklyCloudClient,
+    encode_rgb_frames_to_gif,
+    make_virtual_2d_square_coords,
 )
 from .discovery import (
     DiscoveredTwinklyDevice,
@@ -109,8 +111,10 @@ __all__ = [
     "compile_custom_frames_movie",
     "compile_procedural_movie",
     "compute_layout_hash",
+    "encode_rgb_frames_to_gif",
     "generate_effect_frame",
     "is_valid_device_host",
+    "make_virtual_2d_square_coords",
     "map_coordinates",
     "normalize_fit_mode",
     "resolve_safe_media_path",
